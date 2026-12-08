@@ -47,6 +47,8 @@ env CODEX_HOME="$relay_codex_home" codex -c 'cli_auth_credentials_store="file"' 
 
 Enable **Use connected apps and plugins** to let Codex choose an app for your request. Use a WhatsApp reply or a caption beginning with `@codex` to include a message or attachment. Live commands can change local files and use connected services.
 
+To continue a saved Relay chat, reply to your earlier `@codex` message in WhatsApp and begin the reply with `@codex`. Send a fresh `@codex` message to start a new chat.
+
 In **Advanced**, use **Personal Instructions** to set your writing style, sign-off, or default project. The plugin switches control which connected apps Relay can use.
 
 For a recent email Relay sent, try `@codex Reply to their latest email and thank them`. Relay looks in the current WhatsApp chat first and can use a single recent send from another chat. If Relay needs more detail, use `@codex Reply to name@example.com in the Gmail thread “Subject”`. Relay verifies the recipient and message before approving a send.

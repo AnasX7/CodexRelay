@@ -105,8 +105,9 @@ public enum Policy {
                              connectedTools: connectedTools, disabledApps: disabledApps).flatMap { ["-c", $0] }
     }
 
-    public static func codexArguments(output: String, serverSocket: String) -> [String] {
-        ["exec", "--remote", "unix://\(serverSocket)", "--json", "--color", "never", "--output-last-message", output, "-"]
+    public static func codexArguments(output: String, serverSocket: String, resuming threadID: String? = nil) -> [String] {
+        let command = ["exec", "--remote", "unix://\(serverSocket)", "--json", "--color", "never", "--output-last-message", output]
+        return command + (threadID.map { ["resume", $0] } ?? []) + ["-"]
     }
     public static func sandboxArguments(directory: String, privateRoot: String, executable: URL, outsideCanary: String,
                                         privateCanary: String, attachment: URL?, connectedTools: Bool = false,

@@ -236,7 +236,8 @@ public final class WhatsAppDB {
         let hasMedia = mediaColumns.contains("Z_PK")
         let mediaJoin = hasMedia ? "LEFT JOIN ZWAMEDIAITEM media ON media.Z_PK=q.ZMEDIAITEM" : ""
         let rows = try query("""
-            SELECT q.Z_PK, q.ZMESSAGETYPE, substr(q.ZTEXT,1,12001), \(mediaTitle), \(mediaPath)
+            SELECT q.Z_PK, q.ZMESSAGETYPE, substr(q.ZTEXT,1,12001), \(mediaTitle), \(mediaPath),
+                   q.ZISFROMME, q.ZMESSAGEDATE, q.ZSTANZAID
             FROM ZWAMESSAGE r JOIN ZWAMESSAGE q ON q.ZCHATSESSION=r.ZCHATSESSION \(mediaJoin)
             WHERE r.Z_PK=?1 AND r.ZISFROMME=1 AND q.Z_PK<>r.Z_PK
               AND (q.Z_PK=?2 OR q.ZSTANZAID=?3)
@@ -250,7 +251,9 @@ public final class WhatsAppDB {
                 guard result == SQLITE_OK else { throw self.error(result) }
             }) { row in
                 (id: sqlite3_column_int64(row, 0), type: sqlite3_column_int(row, 1),
-                 text: self.string(row, 2), title: self.string(row, 3), path: self.string(row, 4))
+                 text: self.string(row, 2), title: self.string(row, 3), path: self.string(row, 4),
+                 fromMe: sqlite3_column_int(row, 5) == 1, date: sqlite3_column_double(row, 6),
+                 stanza: self.string(row, 7))
             }
 
         guard let row = rows.first, rows.count == 1 || row.id == parentID else { return nil }
@@ -260,8 +263,12 @@ public final class WhatsAppDB {
         let attachment = isAttachment ? attachmentPreview(title: row.title, path: row.path) : nil
         let originalText = Self.previewText(row.text, limit: 12_000)
         let text = row.type == 0 ? originalText ?? snapshot : originalText
+        let matchesQuote = (parentID == 0 || parentID == row.id) && (stanza == nil || stanza == row.stanza)
+        let originalCommand: QuotePreview.OriginalCommand? =
+            matchesQuote && row.fromMe && Policy.command(row.text, settings: Settings()) != nil
+            ? .init(date: Date(timeIntervalSinceReferenceDate: row.date), text: row.text) : nil
         return QuotePreview(kind: "Quoted \(Self.messageKinds[row.type] ?? (isAttachment ? "attachment" : "message"))",
-                            text: text, attachment: attachment)
+                            text: text, attachment: attachment, originalCommand: originalCommand)
     }
 
     private static let messageKinds: [Int32: String] = [

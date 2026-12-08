@@ -1,6 +1,11 @@
 import Foundation
 
 public struct QuotePreview: Codable, Equatable {
+    public struct OriginalCommand: Codable, Equatable {
+        public let date: Date
+        public let text: String
+    }
+
     public struct Attachment: Codable, Equatable {
         public let filename: String?
         public let isDownloaded: Bool?
@@ -11,12 +16,15 @@ public struct QuotePreview: Codable, Equatable {
     public let text: String?
     public let attachment: Attachment?
     public let isDirectAttachment: Bool?
+    public let originalCommand: OriginalCommand?
 
-    init(kind: String, text: String?, attachment: Attachment?, isDirectAttachment: Bool? = nil) {
+    init(kind: String, text: String?, attachment: Attachment?, isDirectAttachment: Bool? = nil,
+         originalCommand: OriginalCommand? = nil) {
         self.kind = kind
         self.text = text
         self.attachment = attachment
         self.isDirectAttachment = isDirectAttachment
+        self.originalCommand = originalCommand
     }
 
     static let unavailable = QuotePreview(kind: "Quoted message unavailable", text: nil, attachment: nil)

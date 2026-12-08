@@ -39,6 +39,56 @@ final class RelayMonitoringTests: XCTestCase {
     }
 
     @MainActor
+    func testWhatsAppReplyReusesOnlyItsOwnSavedCodexChat() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let database = root.appendingPathComponent("ChatStorage.sqlite")
+        let writer = try makeDatabase(at: database)
+        defer { sqlite3_close(writer) }
+        XCTAssertEqual(sqlite3_exec(writer, """
+            ALTER TABLE ZWAMESSAGE ADD COLUMN ZPARENTMESSAGE INTEGER;
+            INSERT INTO ZWACHATSESSION VALUES(1,'chat-one','Same label',0),(2,'chat-two','Same label',0);
+            INSERT INTO ZWAMESSAGE VALUES
+              (2,1,'original',1,800000001,'@codex Remember ORCHID',0,NULL),
+              (3,1,'follow-up',1,800000002,'@codex What word did I give you?',0,2),
+              (4,1,'fresh',1,800000003,'@codex Say NEW',0,NULL),
+              (5,2,'other-chat',1,800000004,'@codex What word did I give you?',0,2),
+              (6,1,'incoming',0,800000005,'@codex Incoming text',0,NULL),
+              (7,1,'reply-to-incoming',1,800000006,'@codex Explain the quote',0,6);
+            """, nil, nil, nil), SQLITE_OK)
+        let db = try WhatsAppDB(url: database)
+        let now = Date(timeIntervalSinceReferenceDate: 800000000)
+        let batch = try db.outgoingBatch(after: 1, since: now, now: now)
+        func makeJob(_ stanza: String, status: JobStatus = .queued) throws -> Job {
+            let message = try XCTUnwrap(batch.messages.first { $0.stanza == stanza })
+            return Job(message: message, status: status, detail: "",
+                       command: Policy.command(message.text, settings: Settings()), quote: try db.quotePreview(for: message))
+        }
+        let chatID = UUID().uuidString
+        do {
+            let store = try StateStore(root: root)
+            var state = RelayCore.State()
+            var previous = try makeJob("original", status: .succeeded)
+            previous.threadID = chatID
+            state.jobs = [previous]
+            try store.save(state)
+        }
+        let relay = RelayModel(root: root, whatsAppURL: database)
+        let resumed = try XCTUnwrap(relay.continuationThread(for: makeJob("follow-up")))
+        XCTAssertEqual(resumed, chatID)
+        let followUpArgs = Policy.codexArguments(output: "result.txt", serverSocket: "/tmp/relay.sock", resuming: resumed)
+        XCTAssertEqual(Array(followUpArgs.suffix(3)), ["resume", chatID, "-"])
+        for stanza in ["fresh", "other-chat", "reply-to-incoming"] {
+            let fresh = try makeJob(stanza)
+            XCTAssertNil(fresh.quote?.originalCommand)
+            XCTAssertNil(try relay.continuationThread(for: fresh))
+        }
+        let freshArgs = Policy.codexArguments(output: "result.txt", serverSocket: "/tmp/relay.sock")
+        XCTAssertFalse(freshArgs.contains("resume"))
+    }
+
+    @MainActor
     func testGmailFollowUpFromAnotherChatRequiresOneConfirmedSend() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)

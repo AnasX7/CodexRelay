@@ -6,7 +6,7 @@ import RelayCore
 
 private let relayClientInfo = [
     "name": "codex_relay",
-    "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
+    "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.1.0"
 ]
 
 final class RelaySocket {
@@ -183,6 +183,7 @@ enum RelayMailWorker {
         let attachment: String?
         let reply: MailSend.Reply?
         let followUp: MailSend.FollowUp?
+        var continuationThreadID: String? = nil
     }
 
     static func run(socketPath: String, directory: URL) throws {
@@ -247,7 +248,20 @@ enum RelayMailWorker {
             recipients = [target.recipient]
             request += "\n\nRelay verified this Gmail reply target. If it matches my request, use Send Email once with to \(target.recipient), subject Re: \(target.subject), and reply_message_id \(target.messageID). Send plain text. If my request names a different person or conversation, ask me to clarify."
         }
-        let threadID = try startThread(ephemeral: false, callID: 6)
+        let threadID: String
+        if let continuation = authorization.continuationThreadID {
+            guard UUID(uuidString: continuation) != nil else { throw RelayError("Invalid Codex chat ID.") }
+            let result = try socket.result("thread/resume", id: 6, params: [
+                "threadId": continuation, "excludeTurns": true
+            ])
+            guard let thread = result["thread"] as? [String: Any], thread["id"] as? String == continuation,
+                  (thread["status"] as? [String: Any])?["type"] as? String != "active" else {
+                throw RelayError("Codex could not resume an idle chat.")
+            }
+            threadID = continuation
+        } else {
+            threadID = try startThread(ephemeral: false, callID: 6)
+        }
         try socket.send(["method": "turn/start", "id": 3, "params": ["threadId": threadID, "input": [
             ["type": "text", "text": request, "text_elements": [] as [String]],
             ["type": "mention", "name": "Gmail", "path": "app://\(MailSend.gmail)"]
@@ -274,7 +288,8 @@ enum RelayMailWorker {
                     let meta = (params["_meta"] ?? params["meta"]) as? [String: Any]
                     let requestedTurn = params["turnId"] as? String
                     let mode = params["mode"] as? String
-                    let valid = !accepted && turnID != nil && (requestedTurn == nil || requestedTurn == turnID)
+                    let matchesTurn = requestedTurn == turnID || (requestedTurn == nil && authorization.continuationThreadID == nil)
+                    let valid = !accepted && turnID != nil && matchesTurn
                         && params["serverName"] as? String == "codex_apps"
                         && (mode == "form" || mode == "openai/form")
                         && meta?["codex_approval_kind"] as? String == "mcp_tool_call"
@@ -297,6 +312,10 @@ enum RelayMailWorker {
                     try socket.send(["id": id, "error": ["code": -32000, "message": "Relay cannot approve this request."]])
                 }
                 continue
+            }
+            if authorization.continuationThreadID != nil {
+                let eventTurn = params["turnId"] as? String ?? (params["turn"] as? [String: Any])?["id"] as? String
+                guard let turnID, eventTurn == turnID else { continue }
             }
             if method == "item/completed", let item = params["item"] as? [String: Any] {
                 if item["type"] as? String == "agentMessage", let text = item["text"] as? String {

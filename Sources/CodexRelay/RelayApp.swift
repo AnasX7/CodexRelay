@@ -287,6 +287,18 @@ final class RelayModel: ObservableObject {
         return MailSend.FollowUp(recipient: recipient, start: began.addingTimeInterval(-3), end: ended.addingTimeInterval(3))
     }
 
+    func continuationThread(for job: Job) throws -> String? {
+        guard job.fromMe, let original = job.quote?.originalCommand else { return nil }
+        let matches = state.jobs.filter {
+            $0.id != job.id && $0.fromMe && $0.date == original.date && $0.original == original.text
+        }
+        guard matches.count == 1, let prior = matches.first, prior.status != .needsDetails,
+              let threadID = prior.threadID, UUID(uuidString: threadID) != nil else { return nil }
+        let db = try openDatabase()
+        guard let chat = try db.outgoingChatID(for: job), try db.outgoingChatID(for: prior) == chat else { return nil }
+        return threadID
+    }
+
     private func runNext() {
         guard mode == .monitoring, !isBusy, let job = state.jobs.last(where: {$0.status == .queued}) else { return }
         do {
@@ -297,6 +309,12 @@ final class RelayModel: ObservableObject {
                 try update(job.id, .dryRun, "Would ask Codex to handle this request from your home folder.")
                 notify("Dry run matched", "No AI request sent.")
                 return // Next poll processes any remaining queued items.
+            }
+            let continuation = try continuationThread(for: job)
+            if job.quote?.originalCommand != nil && continuation == nil {
+                try update(job.id, .needsDetails, "This command has no available Codex chat. Send a fresh @codex message to start one.")
+                notify("Codex chat unavailable", "Open Recent Commands for details.")
+                return
             }
             let executable = try executable(state.settings.codexPath)
             guard let socket = try workerSocket(executable: executable, store: store) else { return }
@@ -331,12 +349,12 @@ final class RelayModel: ObservableObject {
             let p = Process()
             p.executableURL = executable; p.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
             p.arguments = Policy.codexArguments(output: directory.appendingPathComponent("result.txt").path,
-                                                 serverSocket: socket.path)
+                                                 serverSocket: socket.path, resuming: continuation)
             if !recipients.isEmpty || reply != nil || followUp != nil {
                 guard let relayBinary = Bundle.main.executableURL else { throw RelayError("Cannot locate Relay’s mail worker.") }
                 let includesAttachment = prompt.range(of: #"(?i)\b(?:attach|with (?:the )?(?:attached|attachment))\b"#, options: .regularExpression) != nil
                 let authorization = RelayMailWorker.Request(recipients: recipients, attachment: includesAttachment ? attachment?.path : nil,
-                                                            reply: reply, followUp: followUp)
+                                                            reply: reply, followUp: followUp, continuationThreadID: continuation)
                 let approval = directory.appendingPathComponent("mail-authorization.json")
                 try JSONEncoder().encode(authorization).write(to: approval, options: .atomic)
                 try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: approval.path)
