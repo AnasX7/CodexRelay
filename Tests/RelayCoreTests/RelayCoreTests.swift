@@ -53,12 +53,17 @@ final class RelayCoreTests: XCTestCase {
         XCTAssertEqual(batch.cursor, 13)
         XCTAssertEqual(batch.messages.map(\.stanza), ["outgoing-direct", "outgoing-group", "outgoing-other-chat"])
         XCTAssertTrue(batch.messages.allSatisfy(\.fromMe))
+        let outgoing = try XCTUnwrap(batch.messages.first)
+        let recorded = Job(message: outgoing, status: .succeeded, detail: MailSend.confirmedDelivery)
+        XCTAssertEqual(try reader.outgoingChatID(for: recorded), "direct")
         XCTAssertNil(try reader.quotePreview(for: XCTUnwrap(batch.messages.first)))
         XCTAssertTrue(try reader.outgoingBatch(after: batch.cursor, since: now, now: now).messages.isEmpty)
         XCTAssertThrowsError(try reader.outgoingBatch(after: 14, since: now, now: now))
         // Writer remains usable while a read-only connection exists.
         sql("INSERT INTO ZWAMESSAGE VALUES(14,1,'new',1,800000002,'@codex next',0,0)")
         XCTAssertEqual(try reader.outgoingBatch(after: 13, since: now, now: now).messages.map(\.stanza), ["new"])
+        sql("INSERT INTO ZWAMESSAGE VALUES(15,3,'duplicate',1,800000001,'@codex hello',0,0)")
+        XCTAssertNil(try reader.outgoingChatID(for: recorded))
     }
 
     func testQuotedRepliesPreviewTextAndAttachmentsWithinTheSameChat() throws {
@@ -261,8 +266,8 @@ final class RelayCoreTests: XCTestCase {
         XCTAssertEqual(recipients, ["test@example.com"])
         XCTAssertEqual(MailSend.recipients(in: "Send an email to test@example.com and second@example.org: hi"),
                        ["test@example.com", "second@example.org"])
-        XCTAssertTrue(MailSend.isRequested("Send an email to Hassan"))
-        XCTAssertTrue(MailSend.recipients(in: "Send an email to Hassan").isEmpty)
+        XCTAssertTrue(MailSend.isRequested("Send an email to Alex"))
+        XCTAssertTrue(MailSend.recipients(in: "Send an email to Alex").isEmpty)
         XCTAssertFalse(MailSend.isRequested("Make a draft for test@example.com"))
         XCTAssertFalse(MailSend.isRequested("Do not send an email to test@example.com"))
 
@@ -292,5 +297,106 @@ final class RelayCoreTests: XCTestCase {
         XCTAssertTrue(MailSend.recipients(in: "Send the answer by email, draft only\nPerson@example.com").isEmpty)
         XCTAssertFalse(MailSend.isRequested("Draft an email with the answer\nPerson@example.com"))
         XCTAssertFalse(MailSend.isRequested("Don't send him the answer by email\nPerson@example.com"))
+    }
+
+    func testGmailFollowUpRecognizesANaturalReplyRequest() {
+        let request = "he replied to our email reply to him with a funny message and told him about you."
+        XCTAssertTrue(MailSend.isReplyRequested(request))
+        XCTAssertTrue(MailSend.referencesRecentMail(request))
+        XCTAssertTrue(MailSend.referencesRecentMail("They replied to our email. Please reply to them."))
+        XCTAssertTrue(MailSend.referencesRecentMail("Reply to their latest email and thank them"))
+        XCTAssertFalse(MailSend.isReplyRequested("He replied to our email with a joke."))
+        XCTAssertFalse(MailSend.isReplyRequested("He replied to our email. Reply to him, but keep it as a draft."))
+        XCTAssertFalse(MailSend.referencesRecentMail("Reply to Alex in the Gmail thread “Planning”"))
+    }
+
+    func testGmailFollowUpUsesOnlyTheVerifiedSentThreadAndNewerReplies() throws {
+        let date = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-01-01T10:00:00Z"))
+        let context = try XCTUnwrap(MailSend.FollowUp(recipient: "alex@example.com",
+                                                     start: date.addingTimeInterval(-5), end: date.addingTimeInterval(5)))
+        let sent: [String: Any] = ["thread_id": "thread1", "subject": "Planning", "labels": ["SENT"],
+                                   "to": ["alex@example.com"], "email_ts": "2026-01-01T10:00:00Z"]
+        let match = try XCTUnwrap(context.sentEmail(in: ["emails": [sent]]))
+        let other = sent.merging(["thread_id": "thread2"]) { _, new in new }
+        XCTAssertNil(context.sentEmail(in: ["emails": [sent, other]]))
+        let newer = ["id": "latest", "thread_id": "thread1", "subject": "Re: Planning",
+                     "from_": "alex@example.com", "email_ts": "2026-01-01T12:00:00Z"]
+        let flattenedSender = newer.merging(["from_": "Alex Example alex@example.com"]) { _, new in new }
+        let ambiguousSender = newer.merging(["from_": "other@example.com alex@example.com"]) { _, new in new }
+        XCTAssertEqual(context.replyTarget(sent: match, inbound: ["emails": [flattenedSender]])?.messageID, "latest")
+        XCTAssertNil(context.replyTarget(sent: match, inbound: ["emails": [ambiguousSender]]))
+        let old = newer.merging(["id": "old", "email_ts": "2026-01-01T09:00:00Z"]) { _, new in new }
+        let unrelated = newer.merging(["thread_id": "thread2"]) { _, new in new }
+        let differentSender = newer.merging(["from_": "unknown@example.com"]) { _, new in new }
+        XCTAssertNil(context.replyTarget(sent: match, inbound: ["emails": [old, unrelated, differentSender]]))
+        XCTAssertEqual(context.replyTarget(sent: match, inbound: ["emails": [old, unrelated, newer]])?.messageID, "latest")
+        XCTAssertNil(context.replyTarget(sent: match, inbound: ["emails": [newer], "next_page_token": "more"]))
+    }
+
+    func testGmailReplyRequiresOneVerifiedThreadAndExactReplyFields() throws {
+        let prompt = "Reply to Alex Example in the Gmail thread “Planning.” Send my thanks."
+        let reply = try XCTUnwrap(MailSend.reply(in: prompt))
+        XCTAssertEqual(reply.subject, "Planning")
+        XCTAssertFalse(MailSend.isReplyRequested("Reply to Alex in the Gmail thread “Planning”. Keep it as a draft."))
+        XCTAssertNil(MailSend.reply(in: "Reply to the email"))
+
+        let first = ["id": "abc123", "thread_id": "thread1", "from_": "alex@example.com", "subject": "Re: Planning"]
+        let inbound = ["emails": [first]]
+        let sent: [String: Any] = ["emails": [["thread_id": "thread1", "to": ["alex@example.com"]]]]
+        XCTAssertNil(MailSend.replyTarget(reply, inbound: inbound, sent: nil))
+        let target = try XCTUnwrap(MailSend.replyTarget(reply, inbound: inbound, sent: sent))
+        var other = first
+        other["thread_id"] = "thread2"
+        let ambiguousSent: [String: Any] = ["emails": [
+            ["thread_id": "thread1", "to": ["alex@example.com"]],
+            ["thread_id": "thread2", "to": ["alex@example.com"]]
+        ]]
+        XCTAssertNil(MailSend.replyTarget(reply, inbound: ["emails": [first, other]], sent: ambiguousSent))
+        XCTAssertNil(MailSend.replyTarget(reply, inbound: ["emails": [first], "next_page_token": "more"], sent: sent))
+
+        let body: [String: Any] = ["mime_type": "text/plain", "body": ["content": "Thanks"]]
+        var args: [String: Any] = ["to": "alex@example.com", "subject": "Re: Planning", "payload": body,
+                                  "reply_message_id": target.messageID]
+        XCTAssertTrue(MailSend.matches(args, recipients: [target.recipient], attachment: nil, reply: target))
+        XCTAssertFalse(MailSend.matches(args, recipients: [target.recipient], attachment: nil))
+        args["reply_message_id"] = "different-message"
+        XCTAssertFalse(MailSend.matches(args, recipients: [target.recipient], attachment: nil, reply: target))
+        args["reply_message_id"] = target.messageID
+        args["to"] = "other@example.com"
+        XCTAssertFalse(MailSend.matches(args, recipients: [target.recipient], attachment: nil, reply: target))
+    }
+
+    func testLocalPreferencesAndDisabledApps() throws {
+        var settings = Settings()
+        settings.connectedTools = true
+        settings.personalInstructions = "Keep emails short and sign Alex."
+        settings.disabledApps = [MailSend.gmail: "Gmail", "test.linear": "Linear"]
+        let loaded = try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(settings))
+        XCTAssertEqual(loaded, settings)
+        XCTAssertFalse(loaded.permitsApp(MailSend.gmail))
+        XCTAssertTrue(loaded.permitsApp("test.calendar"))
+        let options = Policy.codexOverrides(directory: "/example", privateRoot: "/private/state",
+                                           executable: URL(fileURLWithPath: "/example/codex"), connectedTools: true,
+                                           disabledApps: Set(try XCTUnwrap(loaded.disabledApps).keys))
+        XCTAssertTrue(options.contains("apps.\"test.linear\".enabled=false"))
+        XCTAssertFalse(options.contains { $0.contains("send_email.approval_mode") })
+        let request = Policy.prompt(for: "Summarize this", project: nil, quote: nil, attachment: nil,
+                                    personalInstructions: loaded.personalInstructions)
+        XCTAssertTrue(request.contains("My preferences for this task:\nKeep emails short"))
+        XCTAssertTrue(request.contains("My WhatsApp request:\nSummarize this"))
+    }
+
+    func testConnectorOutcomesTrackExternalResults() {
+        func event(_ tool: String, status: String, extra: [String: Any]) -> [String: Any] {
+            ["type": "item.completed", "item": ["type": "mcp_tool_call", "server": "codex_apps",
+                                              "tool": tool, "status": status].merging(extra) { _, new in new }]
+        }
+        let blocked = event("gmail.send_email", status: "failed", extra: ["error": ["message": "approval unavailable"]])
+        XCTAssertEqual(ConnectorOutcome(event: blocked)?.status, .needsApproval)
+        let created = event("linear.save_issue", status: "completed", extra: ["result": ["is_error": false]])
+        XCTAssertEqual(ConnectorOutcome(event: created)?.status, .succeeded)
+        let failed = event("linear.save_issue", status: "completed", extra: ["result": ["is_error": true]])
+        XCTAssertEqual(ConnectorOutcome(event: failed)?.status, .failed)
+        XCTAssertNil(ConnectorOutcome(event: event("gmail.search_emails", status: "completed", extra: [:])))
     }
 }

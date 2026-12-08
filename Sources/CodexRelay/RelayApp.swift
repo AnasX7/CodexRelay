@@ -36,13 +36,19 @@ final class RelayModel: ObservableObject {
     private var worker: Process?
     private var workerInput: FileHandle?
     private var workerDeadline: ContinuousClock.Instant?
-    private var activeID: UUID?
+    @Published private var activeID: UUID?
+    @Published private(set) var runningElapsed: Duration = .zero
+    @Published private var activityNotice = RelayActivity.idle
+    private var completionTimer: Task<Void, Never>?
     private var timeout: Task<Void, Never>?
     private var didTimeout = false
     let root: URL
     private let whatsAppURL: URL
     private let loginSession: String?
     var isBusy: Bool { activeID != nil }
+    var activity: RelayActivity { isBusy ? .working : activityNotice }
+    var currentPrompt: String? { state.jobs.first { $0.id == activeID }?.prompt }
+    var queuedCount: Int { state.jobs.filter { $0.status == .queued }.count }
     var canEdit: Bool { mode == .stopped && !isBusy && ready }
 
     init(root: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/CodexRelay", isDirectory: true),
@@ -129,6 +135,7 @@ final class RelayModel: ObservableObject {
             whatsAppConnected = true
             if settings.liveExecution { _ = try executable(settings.codexPath) }
             if settings.codexPath != state.settings.codexPath || settings.connectedTools != state.settings.connectedTools
+                || settings.disabledApps != state.settings.disabledApps
                 || (!settings.liveExecution && !desktopEnabled) { stopWorker() }
             var next = state; next.settings = settings; next.fingerprint = db.fingerprint
             try commit(next); error = nil; needsWhatsAppAccess = false; return true
@@ -139,6 +146,19 @@ final class RelayModel: ObservableObject {
             throw RelayError("Select a trusted, absolute Codex executable path (run which codex in Terminal).")
         }
         return URL(fileURLWithPath: path)
+    }
+    func installedApps() async throws -> [RelayAppInfo] {
+        guard state.settings.connectedTools == true, let store else {
+            throw RelayError("Enable and save connected apps before loading them.")
+        }
+        for _ in 0..<10 {
+            if let endpoint = try workerSocket(executable: executable(state.settings.codexPath), store: store) {
+                let path = endpoint.path
+                return try await Task.detached { try RelayAppInfo.installed(socketPath: path) }.value
+            }
+            try await Task.sleep(for: .milliseconds(500))
+        }
+        throw RelayError("Codex is still starting. Try loading plugins again.")
     }
     func start() {
         guard ready, mode != .monitoring else { return }
@@ -222,9 +242,53 @@ final class RelayModel: ObservableObject {
         guard let i = state.jobs.firstIndex(where: {$0.id == id}) else { throw RelayError("Task missing from history.") }
         var next = state; next.jobs[i].status = status; next.jobs[i].detail = detail; next.jobs[i].threadID = thread
         try commit(next)
+        guard let notice = activityNotice.notice(for: status, detail: detail) else { return }
+        completionTimer?.cancel()
+        completionTimer = nil
+        activityNotice = notice
+        if case .completed = notice {
+            completionTimer = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(8))
+                guard !Task.isCancelled else { return }
+                self?.acknowledgeActivity()
+            }
+        }
     }
+
+    func acknowledgeActivity() {
+        completionTimer?.cancel()
+        completionTimer = nil
+        activityNotice = .idle
+    }
+    func recentMail(for job: Job) throws -> MailSend.FollowUp? {
+        guard job.fromMe, let store else { return nil }
+        let recentSends = state.jobs.filter {
+            $0.fromMe && $0.status == .succeeded && $0.detail == MailSend.confirmedDelivery
+                && $0.date < job.date && job.date.timeIntervalSince($0.date) < 7 * 24 * 60 * 60
+        }
+        guard !recentSends.isEmpty else { return nil }
+        let db = try openDatabase()
+        guard let chat = try db.outgoingChatID(for: job) else { return nil }
+        let candidates = try recentSends.compactMap { prior -> (job: Job, chat: String?, folder: URL, approval: RelayMailWorker.Request?)? in
+            let folder = try store.jobDirectory(prior.id)
+            let data = try? Data(contentsOf: folder.appendingPathComponent("mail-authorization.json"))
+            let approval = data.flatMap { try? JSONDecoder().decode(RelayMailWorker.Request.self, from: $0) }
+            guard approval?.reply == nil, approval?.followUp == nil else { return nil }
+            return (prior, try db.outgoingChatID(for: prior), folder, approval)
+        }
+        let local = candidates.filter { $0.chat == chat }
+        let matches = local.isEmpty ? candidates : local
+        guard matches.count == 1, let prior = matches.first, prior.chat != nil,
+              let approval = prior.approval, approval.recipients.count == 1, let recipient = approval.recipients.first,
+              let priorPrompt = prior.job.prompt, MailSend.recipients(in: priorPrompt) == approval.recipients,
+              let began = try? prior.folder.appendingPathComponent("prompt.txt").resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+              let ended = try? prior.folder.appendingPathComponent("events.jsonl").resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+              ended >= began, ended.timeIntervalSince(began) <= 31 * 60 else { return nil }
+        return MailSend.FollowUp(recipient: recipient, start: began.addingTimeInterval(-3), end: ended.addingTimeInterval(3))
+    }
+
     private func runNext() {
-        guard mode == .monitoring, activeID == nil, let job = state.jobs.last(where: {$0.status == .queued}) else { return }
+        guard mode == .monitoring, !isBusy, let job = state.jobs.last(where: {$0.status == .queued}) else { return }
         do {
             guard job.fromMe else { throw RelayError("Only outgoing WhatsApp messages can run commands.") }
             guard let prompt = job.prompt else { throw RelayError("Missing WhatsApp request.") }
@@ -244,8 +308,18 @@ final class RelayModel: ObservableObject {
                 attachment = nil
             }
             let input = directory.appendingPathComponent("prompt.txt")
-            var request = Policy.prompt(for: prompt, project: job.project, quote: job.quote, attachment: attachment)
-            let wantsSend = state.settings.connectedTools == true && MailSend.isRequested(prompt)
+            var request = Policy.prompt(for: prompt, project: job.project, quote: job.quote, attachment: attachment,
+                                        personalInstructions: state.settings.personalInstructions)
+            let wantsSend = state.settings.permitsApp(MailSend.gmail) && MailSend.isRequested(prompt)
+            let wantsReply = state.settings.permitsApp(MailSend.gmail) && MailSend.isReplyRequested(prompt)
+            let reply = wantsReply ? MailSend.reply(in: prompt) : nil
+            let followUp = wantsReply && reply == nil && MailSend.referencesRecentMail(prompt)
+                ? try recentMail(for: job) : nil
+            if wantsReply && reply == nil && followUp == nil {
+                try update(job.id, .needsDetails, "Relay couldn’t match one recent Gmail conversation. Include the recipient and exact email subject.")
+                notify("Gmail reply needs details", "Open Recent Commands to see what Relay needs.")
+                return
+            }
             let recipients = wantsSend ? MailSend.recipients(in: prompt) : []
             if wantsSend && recipients.isEmpty {
                 request += "\n\nRelay could not verify the recipient. Ask me to resend with the email address after ‘send an email to’. Do not create a draft unless I ask for one."
@@ -258,10 +332,11 @@ final class RelayModel: ObservableObject {
             p.executableURL = executable; p.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
             p.arguments = Policy.codexArguments(output: directory.appendingPathComponent("result.txt").path,
                                                  serverSocket: socket.path)
-            if !recipients.isEmpty {
+            if !recipients.isEmpty || reply != nil || followUp != nil {
                 guard let relayBinary = Bundle.main.executableURL else { throw RelayError("Cannot locate Relay’s mail worker.") }
                 let includesAttachment = prompt.range(of: #"(?i)\b(?:attach|with (?:the )?(?:attached|attachment))\b"#, options: .regularExpression) != nil
-                let authorization = RelayMailWorker.Request(recipients: recipients, attachment: includesAttachment ? attachment?.path : nil)
+                let authorization = RelayMailWorker.Request(recipients: recipients, attachment: includesAttachment ? attachment?.path : nil,
+                                                            reply: reply, followUp: followUp)
                 let approval = directory.appendingPathComponent("mail-authorization.json")
                 try JSONEncoder().encode(authorization).write(to: approval, options: .atomic)
                 try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: approval.path)
@@ -283,16 +358,25 @@ final class RelayModel: ObservableObject {
             // Persist the launch decision BEFORE starting the subprocess.
             try update(job.id, .running, attachment == nil ? "Running on this Mac" : "Running with an attachment")
             activeID = job.id; process = p; didTimeout = false
+            runningElapsed = .zero
             p.terminationHandler = { [weak self] finished in
                 let exit = finished.terminationStatus
                 try? out.close(); try? err.close()
                 Task { @MainActor [weak self] in self?.finished(job.id, exit: exit, directory: directory) }
             }
             try p.run()
+            let started = ContinuousClock.now
             timeout = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 30 * 60 * 1_000_000_000)
-                guard !Task.isCancelled, self?.activeID == job.id else { return }
-                self?.didTimeout = true; self?.cancelTask()
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard !Task.isCancelled, let self, self.activeID == job.id else { return }
+                    self.runningElapsed = started.duration(to: .now)
+                    if self.runningElapsed >= .seconds(30 * 60) {
+                        self.didTimeout = true
+                        self.cancelTask()
+                        return
+                    }
+                }
             }
         } catch {
             process = nil; activeID = nil
@@ -360,7 +444,8 @@ final class RelayModel: ObservableObject {
         server.environment = workerEnvironment(executable: executable, store: store)
         server.arguments = ["--relay-app-server", executable.path]
             + Policy.appServerArguments(directory: home.path, privateRoot: store.root.path, executable: executable,
-                                        connectedTools: state.settings.connectedTools == true)
+                                        connectedTools: state.settings.connectedTools == true,
+                                        disabledApps: Set(state.settings.disabledApps?.keys.map { $0 } ?? []))
         let lifetime = Pipe()
         server.standardInput = lifetime
         let logURL = store.root.appendingPathComponent("app-server.log")
@@ -402,7 +487,8 @@ final class RelayModel: ObservableObject {
         test.executableURL = executable; test.currentDirectoryURL = home
         test.arguments = Policy.sandboxArguments(directory: home.path, privateRoot: store.root.path, executable: executable,
                                                  outsideCanary: outside.path, privateCanary: inside.path, attachment: attachment,
-                                                 connectedTools: state.settings.connectedTools == true)
+                                                 connectedTools: state.settings.connectedTools == true,
+                                                 disabledApps: Set(state.settings.disabledApps?.keys.map { $0 } ?? []))
         test.environment = environment; test.standardInput = FileHandle.nullDevice
         test.standardOutput = log; test.standardError = log
         let done = DispatchSemaphore(value: 0)
@@ -427,29 +513,59 @@ final class RelayModel: ObservableObject {
         var thread: String?
         var mailAuthorized = false
         var mailSent = false
+        var mailNeedsDetails = false
+        var mailNeedsApproval = false
+        var outcomes: [String: ConnectorOutcome] = [:]
         let events = directory.appendingPathComponent("events.jsonl")
         if let h = try? FileHandle(forReadingFrom: events) {
-            let prefix = (try? h.read(upToCount: 256*1024)) ?? Data()
-            try? h.close()
-            for line in String(decoding: prefix, as: UTF8.self).split(separator: "\n") {
-                guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
+            defer { try? h.close() }
+            func observe(_ line: Data) {
+                guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
                 switch obj["type"] as? String {
                 case "thread.started":
                     if let raw = obj["thread_id"] as? String, UUID(uuidString: raw) != nil { thread = raw }
                 case "mail.send_authorized": mailAuthorized = true
                 case "mail.sent": mailSent = true
+                case "mail.needs_details": mailNeedsDetails = true
+                case "mail.needs_approval": mailNeedsApproval = true
                 default: break
                 }
+                if let outcome = ConnectorOutcome(event: obj) { outcomes[outcome.tool] = outcome }
             }
+            var line = Data()
+            var oversized = false
+            while let chunk = try? h.read(upToCount: 32 * 1024), !chunk.isEmpty {
+                var start = chunk.startIndex
+                while start != chunk.endIndex {
+                    let newline = chunk[start...].firstIndex(of: 10)
+                    let end = newline ?? chunk.endIndex
+                    if line.count + end - start > 2 * 1024 * 1024 { oversized = true }
+                    if !oversized { line.append(contentsOf: chunk[start..<end]) }
+                    if newline != nil {
+                        if !oversized { observe(line) }
+                        line.removeAll(keepingCapacity: true)
+                        oversized = false
+                    }
+                    start = newline.map { chunk.index(after: $0) } ?? chunk.endIndex
+                }
+            }
+            if !oversized && !line.isEmpty { observe(line) }
         }
+        let connector = outcomes.values.sorted { $0.tool < $1.tool }
+        let unresolved = connector.first { $0.status != .succeeded }
         let detail: String
-        if mailSent { detail = "Gmail confirmed the email was sent." }
-        else if mailAuthorized { detail = "Gmail delivery unconfirmed. Check Sent before retrying." }
-        else if didTimeout { detail = "30-minute timeout; termination requested." }
-        else { detail = "Codex exit status \(exit)" }
-        do { try update(id, mailSent || (exit == 0 && !didTimeout) ? .succeeded : .failed, detail, thread: thread) }
+        let status: JobStatus
+        if mailSent { (status, detail) = (.succeeded, MailSend.confirmedDelivery) }
+        else if mailAuthorized { (status, detail) = (.failed, "Gmail delivery unconfirmed. Check Sent before retrying.") }
+        else if mailNeedsDetails { (status, detail) = (.needsDetails, "Gmail couldn’t identify one reply. Specify the email address and exact subject.") }
+        else if mailNeedsApproval { (status, detail) = (.needsApproval, "Gmail needs approval. Review the Codex chat.") }
+        else if let unresolved { (status, detail) = (unresolved.status, unresolved.detail) }
+        else if didTimeout { (status, detail) = (.failed, "30-minute timeout; termination requested.") }
+        else if exit == 0 { (status, detail) = (.succeeded, connector.first?.detail ?? "Codex completed the task.") }
+        else { (status, detail) = (.failed, "Codex exit status \(exit).") }
+        do { try update(id, status, detail, thread: thread) }
         catch { halt(.stopped); self.error = error.localizedDescription }
-        notify(exit == 0 && !didTimeout ? "Codex task finished" : "Codex task ended", "Open Codex Relay for the output.")
+        notify(status == .succeeded ? "Codex task finished" : "Codex task needs attention", "Open Codex Relay for the result.")
         runNext()
     }
     private func notify(_ title: String, _ body: String) {
@@ -505,7 +621,8 @@ struct CodexRelayApp: App {
     @StateObject private var model = RelayModel()
 
     var body: some Scene {
-        MenuBarExtra("Codex Relay", systemImage: model.mode == .monitoring ? "bolt.circle.fill" : "bolt") {
+        MenuBarExtra(model.activity.accessibilityLabel,
+                     systemImage: model.activity.systemImage ?? (model.mode == .monitoring ? "bolt.circle.fill" : "bolt")) {
             RelayMenu(model: model)
         }
         .menuBarExtraStyle(.menu)
@@ -532,7 +649,7 @@ struct RelayMenu: View {
     var body: some View {
         let mode = model.state.settings.liveExecution ? "Live" : "Dry Run"
 
-        Text("\(model.mode.rawValue) · \(mode)")
+        Text(status(for: mode))
 
         if model.mode == .monitoring {
             Button("Pause Monitoring") { model.pause() }
@@ -558,6 +675,7 @@ struct RelayMenu: View {
         Divider()
 
         Button("Recent Commands…") {
+            model.acknowledgeActivity()
             openWindow(id: "relay-history")
             NSApp.activate()
         }
@@ -574,6 +692,27 @@ struct RelayMenu: View {
             NSApp.terminate(nil)
         }
         .disabled(model.isBusy)
+    }
+
+    private func status(for mode: String) -> String {
+        let queued = model.queuedCount == 0 ? "" : " · \(model.queuedCount) queued"
+        switch model.activity {
+        case .working:
+            let time = model.runningElapsed.formatted(.time(pattern: .minuteSecond))
+            let prompt = model.currentPrompt?.split(whereSeparator: \.isNewline).first.map { " · \(abbreviate(String($0), limit: 35))" } ?? ""
+            return "Working \(time)\(queued)\(prompt)"
+        case .completed(let dryRun, let detail):
+            return (dryRun ? "Dry run matched" : abbreviate(detail, limit: 58)) + queued
+        case .attention(let detail):
+            return abbreviate(detail, limit: 58)
+        case .idle:
+            return "\(model.mode.rawValue) · \(mode)\(queued)"
+        }
+    }
+
+    private func abbreviate(_ text: String, limit: Int) -> String {
+        let line = text.split(whereSeparator: \.isNewline).joined(separator: " ")
+        return line.count > limit ? String(line.prefix(limit - 1)) + "…" : line
     }
 
     private var settingsLabel: String {
@@ -622,7 +761,7 @@ struct RelayHistory: View {
                             }
                             .padding(.leading, 12)
                         }
-                        Text(job.status == .dryRun ? "Dry run matched" : job.status.rawValue.capitalized)
+                        Text(historyStatus(job.status))
                             .font(.callout.weight(.medium))
                         Text(job.detail)
                             .foregroundStyle(.secondary)
@@ -631,11 +770,27 @@ struct RelayHistory: View {
                             Button("Show Output in Finder") { model.openOutput(job) }
                                 .buttonStyle(.bordered)
                         }
+                        if let id = job.threadID, job.status != .needsDetails {
+                            Button("Copy Codex Chat ID") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(id, forType: .string)
+                            }
+                            .buttonStyle(.bordered)
+                        }
                     }
                     .padding(.vertical, 6)
                 }
                 .listStyle(.inset)
             }
+        }
+    }
+
+    private func historyStatus(_ status: JobStatus) -> String {
+        switch status {
+        case .dryRun: return "Dry run matched"
+        case .needsApproval: return "Needs approval"
+        case .needsDetails: return "Needs details"
+        default: return status.rawValue.capitalized
         }
     }
 }
@@ -647,6 +802,9 @@ struct RelaySettings: View {
     @State private var saved = false
     @State private var confirmLive = false
     @State private var reset = false
+    @State private var installedApps: [RelayAppInfo] = []
+    @State private var pluginError: String?
+    @State private var loadingPlugins = false
 
     private enum Pane { case whatsApp, advanced }
     @State private var pane = Pane.whatsApp
@@ -799,15 +957,74 @@ struct RelaySettings: View {
             }
         }
         .disabled(!model.canEdit)
+
+        Section {
+            TextEditor(text: Binding(
+                get: { draft.personalInstructions ?? "" },
+                set: { draft.personalInstructions = $0.isEmpty ? nil : String($0.prefix(4_000)) }
+            ))
+            .frame(minHeight: 90)
+            .accessibilityLabel("Personal instructions")
+        } header: {
+            Text("Personal Instructions")
+        } footer: {
+            Text("Set preferences for future @codex tasks, such as your writing style, sign-off, or default project.")
+        }
+        .disabled(!model.canEdit)
+
         Section {
             Toggle("Use connected apps and plugins", isOn: Binding(
                 get: { draft.connectedTools == true },
                 set: { draft.connectedTools = $0 }
             ))
+            if draft.connectedTools == true {
+                ForEach(appChoices) { app in
+                    Toggle(app.name, isOn: Binding(
+                        get: { draft.disabledApps?[app.id] == nil },
+                        set: { enabled in
+                            var disabled = draft.disabledApps ?? [:]
+                            disabled[app.id] = enabled ? nil : app.name
+                            draft.disabledApps = disabled.isEmpty ? nil : disabled
+                        }
+                    ))
+                }
+                Button(loadingPlugins ? "Loading Plugins…" : "Refresh Plugins") {
+                    Task { await loadPlugins() }
+                }
+                .disabled(loadingPlugins || model.state.settings.connectedTools != true)
+                if model.state.settings.connectedTools != true {
+                    Text("Save Settings to load plugins from your Codex account.")
+                        .foregroundStyle(.secondary)
+                } else if let pluginError {
+                    Text(pluginError)
+                        .foregroundStyle(.secondary)
+                }
+            }
         } footer: {
             Text("Codex chooses from connected plugins based on your request and any quoted or attached material. Apps follow their tool permissions.")
         }
         .disabled(!model.canEdit)
+        .task(id: model.state.settings.connectedTools) {
+            if model.state.settings.connectedTools == true { await loadPlugins() }
+        }
+    }
+
+    private var appChoices: [RelayAppInfo] {
+        let known = Set(installedApps.map(\.id))
+        let disabled = (draft.disabledApps ?? [:]).filter { !known.contains($0.key) }
+        return (installedApps + disabled.map { .init(id: $0.key, name: $0.value) })
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    private func loadPlugins() async {
+        guard !loadingPlugins else { return }
+        loadingPlugins = true
+        defer { loadingPlugins = false }
+        do {
+            installedApps = try await model.installedApps()
+            pluginError = installedApps.isEmpty ? "No connected plugins are available." : nil
+        } catch is CancellationError {
+        } catch { pluginError = error.localizedDescription }
     }
 
     private func load() {

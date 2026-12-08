@@ -6,7 +6,7 @@ import Glibc
 #endif
 
 public enum JobStatus: String, Codable {
-    case queued, running, succeeded, failed, skipped, dryRun, interrupted
+    case queued, running, succeeded, failed, skipped, dryRun, interrupted, needsApproval, needsDetails
     case review // Kept to decode history from builds that accepted incoming commands.
 }
 public enum MonitoringMode: String, Codable {

@@ -9,3 +9,4 @@ TEST-RESULTS.txt
 *.pfx
 *.keychain-db
 ChatStorage.sqlite*
+.relay-local-install

@@ -137,6 +137,22 @@ public final class WhatsAppDB {
     public func highWater() throws -> Int64 {
         try query("SELECT COALESCE(MAX(Z_PK),0) FROM ZWAMESSAGE") { sqlite3_column_int64($0,0) }.first ?? 0
     }
+
+    public func outgoingChatID(for job: Job) throws -> String? {
+        guard job.fromMe else { return nil }
+        let matches = try query("""
+            SELECT c.ZCONTACTJID FROM ZWAMESSAGE m JOIN ZWACHATSESSION c ON m.ZCHATSESSION=c.Z_PK
+            WHERE m.ZISFROMME=1 AND m.ZMESSAGEDATE=?1 AND m.ZTEXT=?2
+              AND c.ZSESSIONTYPE IN (0,1) AND c.ZCONTACTJID != ''
+            LIMIT 2
+            """, bind: { row in
+                guard sqlite3_bind_double(row, 1, job.date.timeIntervalSinceReferenceDate) == SQLITE_OK,
+                      sqlite3_bind_text(row, 2, job.original, Int32(job.original.utf8.count),
+                                        unsafeBitCast(-1, to: sqlite3_destructor_type.self)) == SQLITE_OK else { throw self.error() }
+            }) { self.string($0, 0) }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
     public func outgoingBatch(after: Int64, since: Date, now: Date = Date()) throws -> Batch {
         // Snapshot upper bound and short SELECTs. Rows added beyond upper are read next poll.
         let upper = try highWater()

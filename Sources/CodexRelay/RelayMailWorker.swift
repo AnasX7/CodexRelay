@@ -4,6 +4,11 @@ import Darwin
 import Foundation
 import RelayCore
 
+private let relayClientInfo = [
+    "name": "codex_relay",
+    "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
+]
+
 final class RelaySocket {
     private let fd: Int32
     private var deadline = Date().addingTimeInterval(15)
@@ -65,7 +70,7 @@ final class RelaySocket {
         return data
     }
 
-    func upgrade() throws {
+    func upgrade(timeout: TimeInterval = 30 * 60) throws {
         let key = Data((0..<16).map { _ in UInt8.random(in: .min ... .max) }).base64EncodedString()
         let request = "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: \(key)\r\nSec-WebSocket-Version: 13\r\n\r\n"
         try write(Data(request.utf8))
@@ -83,7 +88,7 @@ final class RelaySocket {
                   return parts.count == 2 && parts[0].lowercased() == "sec-websocket-accept"
                       && parts[1].trimmingCharacters(in: .whitespaces) == accept
               }) else { throw RelayError("The App Server refused its WebSocket handshake.") }
-        deadline = Date().addingTimeInterval(30 * 60)
+        deadline = Date().addingTimeInterval(timeout)
     }
 
     private func frame(_ data: Data, opcode: UInt8) throws {
@@ -102,6 +107,18 @@ final class RelaySocket {
 
     func send(_ message: [String: Any]) throws {
         try frame(JSONSerialization.data(withJSONObject: message), opcode: 1)
+    }
+
+    func result(_ method: String, id: Int, params: [String: Any]) throws -> [String: Any] {
+        try send(["method": method, "id": id, "params": params])
+        while true {
+            let event = try receive()
+            guard event["method"] == nil, event["id"] as? Int == id else { continue }
+            guard let result = event["result"] as? [String: Any] else {
+                throw RelayError("Codex could not complete the \(method) request.")
+            }
+            return result
+        }
     }
 
     func receive() throws -> [String: Any] {
@@ -139,10 +156,33 @@ final class RelaySocket {
     }
 }
 
+struct RelayAppInfo: Identifiable, Sendable {
+    let id: String
+    let name: String
+
+    static func installed(socketPath: String) throws -> [Self] {
+        let socket = try RelaySocket(path: socketPath)
+        try socket.upgrade(timeout: 30)
+        _ = try socket.result("initialize", id: 1, params: [
+            "clientInfo": relayClientInfo,
+            "capabilities": ["experimentalApi": true]
+        ])
+        try socket.send(["method": "initialized"])
+        let data = try socket.result("app/installed", id: 2, params: ["forceRefresh": true])
+        guard let apps = data["apps"] as? [[String: Any]] else { throw RelayError("Codex returned no plugin list.") }
+        return apps.compactMap { app in
+            guard let id = app["id"] as? String, !id.isEmpty else { return nil }
+            return Self(id: id, name: app["runtimeName"] as? String ?? id)
+        }
+    }
+}
+
 enum RelayMailWorker {
     struct Request: Codable {
         let recipients: Set<String>
         let attachment: String?
+        let reply: MailSend.Reply?
+        let followUp: MailSend.FollowUp?
     }
 
     static func run(socketPath: String, directory: URL) throws {
@@ -150,51 +190,85 @@ enum RelayMailWorker {
             from: Data(contentsOf: directory.appendingPathComponent("mail-authorization.json")))
         let input = directory.appendingPathComponent("prompt.txt")
         let output = directory.appendingPathComponent("result.txt")
-        let recipients = authorization.recipients
-        guard !recipients.isEmpty else { throw RelayError("Supply a recipient email address to send from WhatsApp.") }
+        var recipients = authorization.recipients
+        guard !recipients.isEmpty || authorization.reply != nil || authorization.followUp != nil else {
+            throw RelayError("Supply a recipient email address to send from WhatsApp.")
+        }
         let socket = try RelaySocket(path: socketPath)
         try socket.upgrade()
-        func rpc(_ method: String, _ id: Int, _ params: [String: Any]) throws {
-            try socket.send(["method": method, "id": id, "params": params])
-        }
         func log(_ event: [String: Any]) throws {
             var line = try JSONSerialization.data(withJSONObject: event)
             line.append(10)
             try FileHandle.standardOutput.write(contentsOf: line)
         }
-        try rpc("initialize", 1, ["clientInfo": ["name": "codex_relay", "version": "0.3.2"],
-                                  "capabilities": ["experimentalApi": true, "mcpServerOpenaiFormElicitation": true]])
-        var threadID: String?
+        func startThread(ephemeral: Bool, callID: Int) throws -> String {
+            let result = try socket.result("thread/start", id: callID, params: ["ephemeral": ephemeral])
+            guard let thread = result["thread"] as? [String: Any], let id = thread["id"] as? String,
+                  UUID(uuidString: id) != nil else { throw RelayError("The App Server returned an invalid chat ID.") }
+            return id
+        }
+        _ = try socket.result("initialize", id: 1, params: [
+            "clientInfo": relayClientInfo,
+            "capabilities": ["experimentalApi": true, "mcpServerOpenaiFormElicitation": true]
+        ])
+        try socket.send(["method": "initialized"])
+        var request = try String(contentsOf: input, encoding: .utf8)
+        var replyTarget: MailSend.ReplyTarget?
+        if authorization.reply != nil || authorization.followUp != nil {
+            let lookupID = try startThread(ephemeral: true, callID: 2)
+            func search(_ query: String, callID: Int) throws -> [String: Any] {
+                let result = try socket.result("mcpServer/tool/call", id: callID, params: [
+                    "threadId": lookupID, "server": "codex_apps", "tool": "gmail.search_emails",
+                    "arguments": ["query": query, "max_results": 25]
+                ])
+                guard result["isError"] as? Bool != true, let data = result["structuredContent"] as? [String: Any] else {
+                    throw RelayError("Gmail could not verify the reply thread.")
+                }
+                return data
+            }
+            let target: MailSend.ReplyTarget?
+            if let reply = authorization.reply {
+                let inbound = try search(reply.inboundQuery, callID: 4)
+                let sent = reply.recipientIsAddress ? nil : try search(reply.sentQuery, callID: 5)
+                target = MailSend.replyTarget(reply, inbound: inbound, sent: sent)
+            } else if let followUp = authorization.followUp,
+                      let sent = try followUp.sentEmail(in: search(followUp.sentQuery, callID: 4)) {
+                target = try followUp.replyTarget(sent: sent, inbound: search(followUp.inboundQuery, callID: 5))
+            } else {
+                target = nil
+            }
+            guard let target else {
+                let message = "Supply the recipient’s email address and the exact Gmail subject so Relay can identify one reply."
+                try message.write(to: output, atomically: true, encoding: .utf8)
+                try log(["type": "mail.needs_details"])
+                throw RelayError(message)
+            }
+            replyTarget = target
+            recipients = [target.recipient]
+            request += "\n\nRelay verified this Gmail reply target. If it matches my request, use Send Email once with to \(target.recipient), subject Re: \(target.subject), and reply_message_id \(target.messageID). Send plain text. If my request names a different person or conversation, ask me to clarify."
+        }
+        let threadID = try startThread(ephemeral: false, callID: 6)
+        try socket.send(["method": "turn/start", "id": 3, "params": ["threadId": threadID, "input": [
+            ["type": "text", "text": request, "text_elements": [] as [String]],
+            ["type": "mention", "name": "Gmail", "path": "app://\(MailSend.gmail)"]
+        ]]])
         var turnID: String?
         var accepted = false
         var sent = false
         var answer = ""
         while true {
             let event = try socket.receive()
-            if event["method"] == nil, let id = event["id"] as? Int, (1...3).contains(id) {
-                guard let result = event["result"] as? [String: Any] else {
+            if event["method"] == nil, event["id"] as? Int == 3 {
+                guard let result = event["result"] as? [String: Any], let turn = result["turn"] as? [String: Any],
+                      let id = turn["id"] as? String, !id.isEmpty else {
                     throw RelayError("The App Server rejected the Gmail chat request.")
                 }
-                if id == 1 {
-                    try socket.send(["method": "initialized"])
-                    try rpc("thread/start", 2, ["ephemeral": false])
-                } else if id == 2 {
-                    guard let thread = result["thread"] as? [String: Any], let id = thread["id"] as? String,
-                          UUID(uuidString: id) != nil else { throw RelayError("The App Server returned an invalid chat ID.") }
-                    threadID = id
-                    try log(["type": "thread.started", "thread_id": id])
-                    let request = try String(contentsOf: input, encoding: .utf8)
-                    try rpc("turn/start", 3, ["threadId": id, "input": [
-                        ["type": "text", "text": request, "text_elements": [] as [String]],
-                        ["type": "mention", "name": "Gmail", "path": "app://\(MailSend.gmail)"]
-                    ]])
-                } else {
-                    turnID = (result["turn"] as? [String: Any])?["id"] as? String
-                }
+                turnID = id
+                try log(["type": "thread.started", "thread_id": threadID])
                 continue
             }
             guard let method = event["method"] as? String, let params = event["params"] as? [String: Any],
-                  let threadID, params["threadId"] as? String == threadID else { continue }
+                  params["threadId"] as? String == threadID else { continue }
             if let id = event["id"] {
                 if method == "mcpServer/elicitation/request" {
                     let meta = (params["_meta"] ?? params["meta"]) as? [String: Any]
@@ -208,10 +282,13 @@ enum RelayMailWorker {
                         && meta?["connector_id"] as? String == MailSend.gmail
                         && meta?["tool_name"] as? String == "gmail.send_email"
                         && MailSend.matches(meta?["tool_params"] as? [String: Any] ?? [:],
-                                            recipients: recipients, attachment: authorization.attachment)
+                                            recipients: recipients, attachment: authorization.attachment, reply: replyTarget)
                     if valid {
                         accepted = true
                         try log(["type": "mail.send_authorized", "thread_id": threadID])
+                    } else if meta?["connector_id"] as? String == MailSend.gmail,
+                              meta?["tool_name"] as? String == "gmail.send_email", !accepted {
+                        try log(["type": "mail.needs_approval"])
                     }
                     let content: Any = valid ? [:] as [String: Any] : NSNull()
                     try socket.send(["id": id, "result": ["action": valid ? "accept" : "decline",
@@ -231,6 +308,11 @@ enum RelayMailWorker {
                    (item["result"] as? [String: Any])?["isError"] as? Bool != true {
                     sent = true
                     try log(["type": "mail.sent", "thread_id": threadID])
+                }
+                if !accepted, item["tool"] as? String == "gmail.send_email",
+                   let message = (item["error"] as? [String: Any])?["message"] as? String,
+                   message.range(of: #"(?i)\b(?:approval|elicitation)\b"#, options: .regularExpression) != nil {
+                    try log(["type": "mail.needs_approval"])
                 }
             }
             if method == "turn/completed" {
