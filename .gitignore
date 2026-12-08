@@ -1,0 +1,11 @@
+.build/
+dist/
+.swiftpm/
+.DS_Store
+TEST-RESULTS.txt
+.env
+.env.*
+*.p12
+*.pfx
+*.keychain-db
+ChatStorage.sqlite*
