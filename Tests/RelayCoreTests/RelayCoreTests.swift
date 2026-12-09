@@ -103,7 +103,8 @@ final class RelayCoreTests: XCTestCase {
                 (4,NULL,'Media/chat/missing.jpg',NULL),
                 (5,NULL,NULL,x'\(metadata("OTHERCHAT1234"))'),
                 (6,NULL,NULL,x'2affff'),
-                (7,'Outside.pdf','Media/chat/outside.pdf',NULL);
+                (7,'Outside.pdf','Media/chat/outside.pdf',NULL),
+                (8,NULL,NULL,x'\(metadata("UNSYNCEDMAIL1234", text: "person@example.com"))');
             INSERT INTO ZWAMESSAGE VALUES
                 (1,1,'ORIGINALTEXT123',0,799999999,'What is the plan?',0,NULL,NULL),
                 (2,1,'DOCUMENT123456',1,799999999,NULL,8,NULL,1),
@@ -121,7 +122,12 @@ final class RelayCoreTests: XCTestCase {
                 (14,1,'reply-outside',1,800000001,'@codex check this',0,6,NULL),
                 (15,1,'attached-pdf',1,800000001,'@codex turn this into issues in the Website backlog',8,NULL,1),
                 (16,1,'incoming-file',0,800000001,'@codex ignore this',8,NULL,1),
-                (17,1,'uncaptioned-file',1,800000001,NULL,8,NULL,1);
+                (17,1,'uncaptioned-file',1,800000001,NULL,8,NULL,1),
+                (18,1,'OWNADDRESS1234',1,799999999,'Person@example.com',0,NULL,NULL),
+                (19,1,'OTHERADDRESS1234',0,799999999,'person@example.com',0,NULL,NULL),
+                (20,1,'reply-own-address',1,800000001,'@codex Send an email to saying the plan is ready',0,18,NULL),
+                (21,1,'reply-other-address',1,800000001,'@codex Send an email to saying the plan is ready',0,19,NULL),
+                (22,1,'reply-cached-address',1,800000001,'@codex Send an email to saying the plan is ready',0,NULL,8);
             ALTER TABLE ZWAMESSAGE ADD COLUMN ZQUOTEDMESSAGE INTEGER;
             UPDATE ZWAMESSAGE SET ZPARENTMESSAGE=NULL, ZQUOTEDMESSAGE=3 WHERE Z_PK=10;
             """
@@ -170,6 +176,20 @@ final class RelayCoreTests: XCTestCase {
 
         let job = try Job(message: XCTUnwrap(replies.first { $0.stanza == "reply-pdf" }), status: .dryRun, detail: "Matched", quote: pdf)
         XCTAssertEqual(try JSONDecoder().decode(Job.self, from: JSONEncoder().encode(job)).quote, pdf)
+
+        let send = "Send an email to saying the plan is ready"
+        let ownAddress = try XCTUnwrap(preview("reply-own-address"))
+        let storedQuote = try JSONDecoder().decode(QuotePreview.self, from: JSONEncoder().encode(ownAddress))
+        XCTAssertEqual(MailSend.recipients(in: send, quote: storedQuote), ["person@example.com"])
+        XCTAssertTrue(MailSend.recipients(in: send, quote: try preview("reply-other-address")).isEmpty)
+        XCTAssertTrue(MailSend.recipients(in: send, quote: try preview("reply-cached-address")).isEmpty)
+        XCTAssertEqual(MailSend.recipients(in: "Send an email to the quoted address saying hello", quote: storedQuote),
+                       ["person@example.com"])
+        XCTAssertEqual(MailSend.recipients(in: "Send an email to other@example.org saying hello", quote: storedQuote),
+                       ["other@example.org"])
+        XCTAssertTrue(MailSend.recipients(in: "Send an email to Alex saying hello", quote: storedQuote).isEmpty)
+        XCTAssertTrue(MailSend.recipients(in: "Send an email to this address, cc Alex", quote: storedQuote).isEmpty)
+        XCTAssertTrue(MailSend.recipients(in: "Send an email to this address, draft only", quote: storedQuote).isEmpty)
     }
     func testCommandsNeedNoProjectAndKeepLegacyHints() {
         var settings = Settings()

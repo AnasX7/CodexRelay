@@ -7,12 +7,19 @@ public enum MailSend {
     private static let sendPrefix = sendOpening + #"(?:(?:an?|the|this)\s+)?(?:e-?mail|mail|it)\b"#
     private static let sendReplyPrefix = sendOpening
         + #"(?:(?:to\h+)?(?:him|her|them|me|us)\h+)?(?:(?:the|this|my|your)\h+)?(?:answer|reply|response|result|summary|it)\h+(?:in|by|via|as)\h+(?:an?\h+)?(?:e-?mail|mail)\b"#
+    private static let sendPersonEmailPrefix = sendOpening
+        + #"(?:to\h+)?(?:him|her|them|me|us)\h+(?:(?:an?|the|this)\h+)?(?:[\p{L}-]+\h+){0,3}(?:e-?mail|mail)\b"#
     private static let address = #"[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}"#
     private static let replyOpening = #"(?i)^\s*(?:(?:can you|could you|please)\h+)*reply\b"#
     private static let replyToRecentMail = replyOpening
         + #"\h+to\h+(?:(?:the|that|this|his|her|their)\h+(?:latest\h+|last\h+)?(?:gmail|e-?mail)|(?:his|her|their)\h+(?:latest\h+)?(?:reply|message)\h+(?:in|on)\h+(?:gmail|e-?mail))\b"#
     private static let mailReplyThenRequest =
         #"(?i)^\s*(?:he|she|they)\h+(?:replied|responded)\h+to\h+(?:(?:my|our|the|that)\h+)?e-?mail(?:[.!?,]\s*|\h+)(?:(?:can you|could you|please)\h+)*(?:reply\h+(?:back\b|to\h+(?:him|her|them)\b)|reply(?=[.!?]|\s*$))"#
+    private static let draftOnly = #"(?i)(?:^\s*(?:(?:can you|could you|please)\h+)*draft\b|\b(?:as\s+(?:a\s+)?draft|(?:create|save|make|keep|leave)(?:\s+\w+){0,3}\s+draft|draft\s+only|do\s+not\s+send|don['’]t\s+send|without\s+sending)\b)"#
+
+    public static func preventsSending(_ request: String) -> Bool {
+        request.range(of: draftOnly, options: .regularExpression) != nil
+    }
 
     public struct Reply: Codable, Equatable {
         public let recipient: String
@@ -77,8 +84,8 @@ public enum MailSend {
     public static func isReplyRequested(_ request: String) -> Bool {
         (request.range(of: replyOpening + #"[^\r\n]{0,140}\b(?:gmail|e-?mail)\b"#, options: .regularExpression) != nil
          || request.range(of: mailReplyThenRequest, options: .regularExpression) != nil)
-            && request.range(of: #"(?i)\b(?:as\s+(?:a\s+)?draft|(?:create|save|make|keep|leave)(?:\s+\w+){0,3}\s+draft|draft\s+only|do\s+not\s+(?:send|reply)|don['’]t\s+(?:send|reply)|without\s+sending)\b"#,
-                             options: .regularExpression) == nil
+            && !preventsSending(request)
+            && request.range(of: #"(?i)\b(?:do\s+not|don['’]t)\s+reply\b"#, options: .regularExpression) == nil
     }
 
     public static func referencesRecentMail(_ request: String) -> Bool {
@@ -122,6 +129,11 @@ public enum MailSend {
         return value[range].lowercased()
     }
 
+    static func standaloneAddress(_ text: String) -> String? {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return mailbox(value) == value ? value : nil
+    }
+
     private static func timestamp(_ email: [String: Any]) -> Date? {
         (email["email_ts"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) }
     }
@@ -161,12 +173,15 @@ public enum MailSend {
     }
 
     public static func isRequested(_ request: String) -> Bool {
-        request.range(of: sendPrefix, options: .regularExpression) != nil
+        !preventsSending(request) && (request.range(of: sendPrefix, options: .regularExpression) != nil
             || request.range(of: sendReplyPrefix, options: .regularExpression) != nil
+            || request.range(of: sendPersonEmailPrefix, options: .regularExpression) != nil)
     }
 
-    public static func recipients(in request: String) -> Set<String> {
-        let pattern = sendPrefix + #"\s+to\s+"# + address + #"(?:\s*(?:,|and\b)\s*"# + address + #")*"#
+    public static func recipients(in request: String, quote: QuotePreview? = nil) -> Set<String> {
+        guard isRequested(request) else { return [] }
+        let mailboxAtBoundary = address + #"(?=$|[\s,;:!?)]|\.(?:\s|$))"#
+        let pattern = sendPrefix + #"\s+to\s+"# + mailboxAtBoundary + #"(?:\s*(?:,|and\b)\s*"# + mailboxAtBoundary + #")*"#
         let reply = sendReplyPrefix + #"[\h\p{Extended_Pictographic}\uFE0F.!?…:]*\R(?:\h*\R)*\h*"#
             + address + #"\h*\z"#
         let prefix: String
@@ -176,8 +191,17 @@ public enum MailSend {
             prefix = String(request[range])
         } else if let range = request.range(of: reply, options: .regularExpression) {
             prefix = String(request[range])
+        } else if let line = request.split(whereSeparator: \.isNewline).last,
+                  let recipient = standaloneAddress(String(line)),
+                  request[..<line.startIndex].range(of: address, options: [.regularExpression, .caseInsensitive]) == nil {
+            return [recipient]
         } else {
-            return []
+            guard let recipient = quote?.outgoingAddress, !request.contains("@"),
+                  request.range(of: #"(?i)\b(?:cc|bcc)\b"#, options: .regularExpression) == nil,
+                  let send = request.range(of: sendPrefix, options: .regularExpression) else { return [] }
+            let destination = #"(?i)\A\s*(?:to\b\s*(?:(?:this|that|the\s+quoted)\s+(?:e-?mail\s+)?address\b[,:]?\s*)?)?"#
+            let body = #"(?:saying\b|about\b|with\s+(?:the\s+)?subject\b|\z)"#
+            return request[send.upperBound...].range(of: destination + body, options: .regularExpression) == nil ? [] : [recipient]
         }
         guard let matcher = try? NSRegularExpression(pattern: address, options: .caseInsensitive) else { return [] }
         return Set(matcher.matches(in: prefix, range: NSRange(prefix.startIndex..., in: prefix)).compactMap {
@@ -186,7 +210,7 @@ public enum MailSend {
     }
 
     public static func matches(_ arguments: [String: Any], recipients: Set<String>, attachment: String?,
-                               reply: ReplyTarget? = nil) -> Bool {
+                               reply: ReplyTarget? = nil, reviewReply: Bool = false) -> Bool {
         guard !recipients.isEmpty, let to = arguments["to"] as? String,
               let subject = arguments["subject"] as? String, !subject.isEmpty,
               !subject.contains(where: \.isNewline),
@@ -205,7 +229,8 @@ public enum MailSend {
                   sentTo == [reply.recipient],
                   normalizedSubject(subject).caseInsensitiveCompare(reply.subject) == .orderedSame else { return false }
         } else if !empty(arguments["reply_message_id"]) {
-            return false
+            guard reviewReply, let id = arguments["reply_message_id"] as? String,
+                  id.range(of: #"\A[A-Za-z0-9_-]{1,128}\z"#, options: .regularExpression) != nil else { return false }
         }
         guard sentTo.count == recipients.count, Set(sentTo) == recipients,
               ["cc", "bcc", "from_address", "reply_to", "classification_label_values"]
@@ -214,5 +239,13 @@ public enum MailSend {
               empty(body["base64_url_content"]) else { return false }
         if empty(arguments["attachment_files"]) { return true }
         return attachment.map { arguments["attachment_files"] as? [String] == [$0] } ?? false
+    }
+
+    public static func reviewRecipients(_ to: String) -> Set<String>? {
+        let entries = to.split(separator: ",", omittingEmptySubsequences: false).map {
+            $0.trimmingCharacters(in: .whitespaces).lowercased()
+        }
+        guard entries.allSatisfy({ $0 == "me" || mailbox($0) == $0 }), Set(entries).count == entries.count else { return nil }
+        return Set(entries)
     }
 }

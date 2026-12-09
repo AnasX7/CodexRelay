@@ -53,6 +53,8 @@ In **Advanced**, use **Personal Instructions** to set your writing style, sign-o
 
 For a recent email Relay sent, try `@codex Reply to their latest email and thank them`. Relay looks in the current WhatsApp chat first and can use a single recent send from another chat. If Relay needs more detail, use `@codex Reply to name@example.com in the Gmail thread “Subject”`. Relay verifies the recipient and message before approving a send.
 
+An explicit send with an email address, or a reply Relay can match to a verified Gmail conversation, can send directly from WhatsApp. Put the address in the command or reply to a message you sent containing just the address. For a quoted address, try `@codex Send an email to the quoted address saying the plan is ready`. When Relay needs your decision, choose **Review Gmail Request…** in the Relay menu. Requests expire after two minutes.
+
 To see Relay chats in Codex Desktop, run the connection installer for your installed copy.
 
 ```sh

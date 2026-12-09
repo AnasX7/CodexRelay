@@ -28,11 +28,13 @@ final class RelayModel: ObservableObject {
     @Published private(set) var needsWhatsAppAccess = false
     @Published private(set) var whatsAppConnected = false
     @Published private(set) var workerStatus: WorkerStatus?
+    @Published private(set) var mailReview: RelayMailWorker.Review?
     @Published var ready = false
     private var store: StateStore?
     private var timer: Task<Void, Never>?
     private var cutoff = Date.distantFuture
     private var process: Process?
+    private var mailDecision: FileHandle?
     private var worker: Process?
     private var workerInput: FileHandle?
     private var workerDeadline: ContinuousClock.Instant?
@@ -41,10 +43,15 @@ final class RelayModel: ObservableObject {
     @Published private var activityNotice = RelayActivity.idle
     private var completionTimer: Task<Void, Never>?
     private var timeout: Task<Void, Never>?
-    private var didTimeout = false
+    private var cancellation: Task<Void, Never>?
+    private enum CancellationReason: Equatable { case requested, timedOut }
+    private var cancellationReason: CancellationReason?
     let root: URL
     private let whatsAppURL: URL
     private let loginSession: String?
+    private let relayExecutableURL: URL?
+    private let taskLimit: Duration
+    private let cancellationGrace: Duration
     var isBusy: Bool { activeID != nil }
     var activity: RelayActivity { isBusy ? .working : activityNotice }
     var currentPrompt: String? { state.jobs.first { $0.id == activeID }?.prompt }
@@ -52,10 +59,15 @@ final class RelayModel: ObservableObject {
     var canEdit: Bool { mode == .stopped && !isBusy && ready }
 
     init(root: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/CodexRelay", isDirectory: true),
-         whatsAppURL: URL = WhatsAppDB.defaultURL, loginSession: String? = currentLoginSession()) {
+         whatsAppURL: URL = WhatsAppDB.defaultURL, loginSession: String? = currentLoginSession(),
+         relayExecutableURL: URL? = Bundle.main.executableURL, taskLimit: Duration = .seconds(30 * 60),
+         cancellationGrace: Duration = .seconds(5)) {
         self.root = root
         self.whatsAppURL = whatsAppURL
         self.loginSession = loginSession
+        self.relayExecutableURL = relayExecutableURL
+        self.taskLimit = taskLimit
+        self.cancellationGrace = cancellationGrace
         do {
             let store = try StateStore(root: root)
             self.store = store
@@ -280,7 +292,8 @@ final class RelayModel: ObservableObject {
         let matches = local.isEmpty ? candidates : local
         guard matches.count == 1, let prior = matches.first, prior.chat != nil,
               let approval = prior.approval, approval.recipients.count == 1, let recipient = approval.recipients.first,
-              let priorPrompt = prior.job.prompt, MailSend.recipients(in: priorPrompt) == approval.recipients,
+              let priorPrompt = prior.job.prompt,
+              MailSend.recipients(in: priorPrompt, quote: prior.job.quote) == approval.recipients,
               let began = try? prior.folder.appendingPathComponent("prompt.txt").resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
               let ended = try? prior.folder.appendingPathComponent("events.jsonl").resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
               ended >= began, ended.timeIntervalSince(began) <= 31 * 60 else { return nil }
@@ -333,16 +346,13 @@ final class RelayModel: ObservableObject {
             let reply = wantsReply ? MailSend.reply(in: prompt) : nil
             let followUp = wantsReply && reply == nil && MailSend.referencesRecentMail(prompt)
                 ? try recentMail(for: job) : nil
-            if wantsReply && reply == nil && followUp == nil {
-                try update(job.id, .needsDetails, "Relay couldn’t match one recent Gmail conversation. Include the recipient and exact email subject.")
-                notify("Gmail reply needs details", "Open Recent Commands to see what Relay needs.")
-                return
-            }
-            let recipients = wantsSend ? MailSend.recipients(in: prompt) : []
-            if wantsSend && recipients.isEmpty {
-                request += "\n\nRelay could not verify the recipient. Ask me to resend with the email address after ‘send an email to’. Do not create a draft unless I ask for one."
-            } else if wantsSend {
-                request += "\n\nUse Gmail’s Send Email tool once, as plain text, to the exact email addresses in my request. Follow the requested action without adding recipients. If sending is blocked, report the reason."
+            let recipients = wantsSend ? MailSend.recipients(in: prompt, quote: job.quote) : []
+            let gmailEnabled = state.settings.permitsApp(MailSend.gmail)
+            if gmailEnabled {
+                request += "\n\nFor Gmail messages use a plain-text body and bare email addresses. For a send or reply use Send Email once. For a draft use Create Draft and leave it unsent. Relay shows required Gmail approvals. Wait for the Gmail result before reporting the outcome."
+                if let address = job.quote?.outgoingAddress, recipients == [address] {
+                    request += "\nUse \(address) from my quoted WhatsApp message as the email recipient."
+                }
             }
             try Data(request.utf8).write(to: input, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: input.path)
@@ -350,22 +360,26 @@ final class RelayModel: ObservableObject {
             p.executableURL = executable; p.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
             p.arguments = Policy.codexArguments(output: directory.appendingPathComponent("result.txt").path,
                                                  serverSocket: socket.path, resuming: continuation)
-            if !recipients.isEmpty || reply != nil || followUp != nil {
-                guard let relayBinary = Bundle.main.executableURL else { throw RelayError("Cannot locate Relay’s mail worker.") }
+            let decision = gmailEnabled ? Pipe() : nil
+            if let decision {
+                guard let relayBinary = relayExecutableURL else { throw RelayError("Cannot locate Relay’s mail worker.") }
                 let includesAttachment = prompt.range(of: #"(?i)\b(?:attach|with (?:the )?(?:attached|attachment))\b"#, options: .regularExpression) != nil
                 let authorization = RelayMailWorker.Request(recipients: recipients, attachment: includesAttachment ? attachment?.path : nil,
-                                                            reply: reply, followUp: followUp, continuationThreadID: continuation)
+                                                            reply: reply, followUp: followUp, continuationThreadID: continuation,
+                                                            draftOnly: MailSend.preventsSending(prompt))
                 let approval = directory.appendingPathComponent("mail-authorization.json")
                 try JSONEncoder().encode(authorization).write(to: approval, options: .atomic)
                 try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: approval.path)
                 p.executableURL = relayBinary
                 p.arguments = ["--relay-gmail-send", socket.path, directory.path]
+                p.standardInput = decision
+            } else {
+                p.standardInput = try FileHandle(forReadingFrom: input)
             }
             let environment = workerEnvironment(executable: executable, store: store)
             p.environment = environment
             try preflight(executable: executable, directory: directory, environment: environment, store: store,
                           attachment: attachment)
-            p.standardInput = try FileHandle(forReadingFrom: input)
             func log(_ name: String) throws -> FileHandle {
                 let url = directory.appendingPathComponent(name)
                 guard FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]) else { throw RelayError("Cannot create task log.") }
@@ -375,7 +389,7 @@ final class RelayModel: ObservableObject {
             p.standardOutput = out; p.standardError = err
             // Persist the launch decision BEFORE starting the subprocess.
             try update(job.id, .running, attachment == nil ? "Running on this Mac" : "Running with an attachment")
-            activeID = job.id; process = p; didTimeout = false
+            activeID = job.id; process = p
             runningElapsed = .zero
             p.terminationHandler = { [weak self] finished in
                 let exit = finished.terminationStatus
@@ -383,15 +397,20 @@ final class RelayModel: ObservableObject {
                 Task { @MainActor [weak self] in self?.finished(job.id, exit: exit, directory: directory) }
             }
             try p.run()
+            if let decision {
+                let writer = decision.fileHandleForWriting
+                _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+                mailDecision = writer
+            }
             let started = ContinuousClock.now
             timeout = Task { [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(1))
                     guard !Task.isCancelled, let self, self.activeID == job.id else { return }
                     self.runningElapsed = started.duration(to: .now)
-                    if self.runningElapsed >= .seconds(30 * 60) {
-                        self.didTimeout = true
-                        self.cancelTask()
+                    self.checkMailReview(in: directory)
+                    if self.runningElapsed >= self.taskLimit {
+                        self.cancelTask(.timedOut)
                         return
                     }
                 }
@@ -454,7 +473,7 @@ final class RelayModel: ObservableObject {
         guard (try? RelaySocket(path: resolved.path)) == nil else {
             throw RelayError("Another Codex process is using Relay’s home. Quit that process and Relay will retry.")
         }
-        guard let relayBinary = Bundle.main.executableURL else { throw RelayError("Cannot locate Relay’s worker.") }
+        guard let relayBinary = relayExecutableURL else { throw RelayError("Cannot locate Relay’s worker.") }
         let server = Process()
         let home = files.homeDirectoryForCurrentUser
         server.executableURL = relayBinary
@@ -520,19 +539,63 @@ final class RelayModel: ObservableObject {
             throw RelayError("File access check failed (exit \(test.terminationStatus)). See sandbox-check.log.")
         }
     }
-    func cancelTask() {
-        guard let process, process.isRunning else { return }
-        process.interrupt() // Remote CLI forwards Ctrl-C to the active turn.
+    func cancelTask() { cancelTask(.requested) }
+
+    private func checkMailReview(in directory: URL) {
+        guard mailDecision != nil else { return }
+        let path = directory.appendingPathComponent(RelayMailWorker.Review.filename)
+        guard let data = try? Data(contentsOf: path),
+              let review = try? JSONDecoder().decode(RelayMailWorker.Review.self, from: data),
+              review.expires > Date() else {
+            mailReview = nil
+            return
+        }
+        if mailReview == nil {
+            mailReview = review
+            notify("Gmail approval required", "Choose Review Gmail Request in the Relay menu.")
+        }
     }
+
+    func decideMail(approve: Bool) {
+        guard let review = mailReview, let writer = mailDecision else { return }
+        mailReview = nil
+        mailDecision = nil
+        if approve && review.expires > Date() { try? writer.write(contentsOf: Data([1])) }
+        try? writer.close()
+    }
+
+    private func cancelTask(_ reason: CancellationReason) {
+        guard cancellationReason == nil, let id = activeID, let process, process.isRunning else { return }
+        cancellationReason = reason
+        decideMail(approve: false)
+        process.interrupt()
+        cancellation = Task { [weak self] in
+            guard let grace = self?.cancellationGrace else { return }
+            try? await Task.sleep(for: grace)
+            guard !Task.isCancelled, let self, self.activeID == id, process.isRunning else { return }
+            self.stopWorker()
+            process.terminate()
+            try? await Task.sleep(for: grace)
+            guard !Task.isCancelled, self.activeID == id else { return }
+            RelayWorker.forceStop(process)
+        }
+    }
+
     private func finished(_ id: UUID, exit: Int32, directory: URL) {
         guard activeID == id else { return }
         timeout?.cancel(); timeout = nil; process = nil; activeID = nil
+        try? mailDecision?.close(); mailDecision = nil; mailReview = nil
+        cancellation?.cancel(); cancellation = nil
+        let reason = cancellationReason
+        cancellationReason = nil
         // Extract only a UUID thread ID; never open a URL supplied by message text/output.
         var thread: String?
         var mailAuthorized = false
         var mailSent = false
         var mailNeedsDetails = false
         var mailNeedsApproval = false
+        var mailReviewDeclined = false
+        var turnEnded = false
         var outcomes: [String: ConnectorOutcome] = [:]
         let events = directory.appendingPathComponent("events.jsonl")
         if let h = try? FileHandle(forReadingFrom: events) {
@@ -546,6 +609,8 @@ final class RelayModel: ObservableObject {
                 case "mail.sent": mailSent = true
                 case "mail.needs_details": mailNeedsDetails = true
                 case "mail.needs_approval": mailNeedsApproval = true
+                case "mail.review_declined": mailReviewDeclined = true
+                case "turn.completed", "turn.failed": turnEnded = true
                 default: break
                 }
                 if let outcome = ConnectorOutcome(event: obj) { outcomes[outcome.tool] = outcome }
@@ -569,16 +634,21 @@ final class RelayModel: ObservableObject {
             }
             if !oversized && !line.isEmpty { observe(line) }
         }
+        if reason != nil && !turnEnded { stopWorker() }
         let connector = outcomes.values.sorted { $0.tool < $1.tool }
         let unresolved = connector.first { $0.status != .succeeded }
         let detail: String
         let status: JobStatus
         if mailSent { (status, detail) = (.succeeded, MailSend.confirmedDelivery) }
         else if mailAuthorized { (status, detail) = (.failed, "Gmail delivery unconfirmed. Check Sent before retrying.") }
+        else if reason == .timedOut { (status, detail) = (.failed, "The task timed out. Verify any external actions before retrying.") }
+        else if reason == .requested { (status, detail) = (.interrupted, "Task cancelled. Verify any external actions before retrying.") }
         else if mailNeedsDetails { (status, detail) = (.needsDetails, "Gmail couldn’t identify one reply. Specify the email address and exact subject.") }
-        else if mailNeedsApproval { (status, detail) = (.needsApproval, "Gmail needs approval. Review the Codex chat.") }
+        else if mailReviewDeclined { (status, detail) = (.interrupted, "Gmail approval was declined or expired.") }
+        else if mailNeedsApproval && !connector.contains(where: { $0.tool.hasPrefix("gmail.") && $0.status == .succeeded }) {
+            (status, detail) = (.needsApproval, "Relay couldn’t review this Gmail action. Open the Codex chat for details.")
+        }
         else if let unresolved { (status, detail) = (unresolved.status, unresolved.detail) }
-        else if didTimeout { (status, detail) = (.failed, "30-minute timeout; termination requested.") }
         else if exit == 0 { (status, detail) = (.succeeded, connector.first?.detail ?? "Codex completed the task.") }
         else { (status, detail) = (.failed, "Codex exit status \(exit).") }
         do { try update(id, status, detail, thread: thread) }
@@ -587,6 +657,7 @@ final class RelayModel: ObservableObject {
         runNext()
     }
     private func notify(_ title: String, _ body: String) {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
         let content = UNMutableNotificationContent(); content.title = title; content.body = body; content.sound = .default
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil), withCompletionHandler: nil)
     }
@@ -656,6 +727,11 @@ struct CodexRelayApp: App {
                 .frame(minWidth: 420, minHeight: 320)
         }
         .defaultSize(width: 520, height: 450)
+        Window("Review Gmail Request", id: "relay-mail-review") {
+            RelayMailReviewView(model: model)
+                .frame(minWidth: 440, minHeight: 360)
+        }
+        .defaultSize(width: 520, height: 420)
     }
 }
 
@@ -669,6 +745,12 @@ struct RelayMenu: View {
 
         Text(status(for: mode))
 
+        if model.mailReview != nil {
+            Button("Review Gmail Request…") {
+                openWindow(id: "relay-mail-review")
+                NSApp.activate()
+            }
+        }
         if model.mode == .monitoring {
             Button("Pause Monitoring") { model.pause() }
         } else {
@@ -714,6 +796,7 @@ struct RelayMenu: View {
 
     private func status(for mode: String) -> String {
         let queued = model.queuedCount == 0 ? "" : " · \(model.queuedCount) queued"
+        if model.mailReview != nil { return "Waiting for Gmail approval\(queued)" }
         switch model.activity {
         case .working:
             let time = model.runningElapsed.formatted(.time(pattern: .minuteSecond))
@@ -737,6 +820,48 @@ struct RelayMenu: View {
         if model.error != nil { return "Monitoring Issue…" }
         if case .unavailable = model.workerStatus { return "Codex Worker Issue…" }
         return "Settings…"
+    }
+}
+
+@MainActor
+struct RelayMailReviewView: View {
+    @ObservedObject var model: RelayModel
+    @Environment(\.dismissWindow) private var dismissWindow
+
+    var body: some View {
+        if let review = model.mailReview {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(review.action).font(.title2.bold())
+                LabeledContent("To") { Text(verbatim: review.to.isEmpty ? "No recipient" : review.to) }
+                LabeledContent("Subject") { Text(verbatim: review.subject) }
+                if let attachment = review.attachment {
+                    LabeledContent("Attachment") { Text(verbatim: attachment) }
+                }
+                Divider()
+                ScrollView {
+                    Text(verbatim: review.body)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+                Divider()
+                HStack {
+                    Text("Expires \(review.expires, style: .time)").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Decline", role: .cancel) { finish(false) }
+                    Button(review.action) { finish(true) }
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+            .padding(20)
+        } else {
+            Text("This Gmail request is no longer pending.")
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func finish(_ approved: Bool) {
+        model.decideMail(approve: approved)
+        dismissWindow(id: "relay-mail-review")
     }
 }
 

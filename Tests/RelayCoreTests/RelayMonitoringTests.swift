@@ -38,6 +38,62 @@ final class RelayMonitoringTests: XCTestCase {
         return db
     }
 
+    func testGmailReviewSeparatesSendingRepliesAndDrafts() {
+        var authorization = RelayMailWorker.Request(recipients: [], attachment: nil, reply: nil, followUp: nil)
+        var message: [String: Any] = [
+            "to": "alex@example.com", "subject": "Plan",
+            "payload": ["mime_type": "text/plain", "body": ["content": "The plan is ready."]]
+        ]
+        func review(_ tool: String) -> RelayMailWorker.Review? {
+            RelayMailWorker.Review(tool: tool, arguments: message, authorization: authorization, reply: nil)
+        }
+        XCTAssertEqual(review("gmail.send_email")?.action, "Send Email")
+        message["reply_message_id"] = "original-123"
+        XCTAssertEqual(review("gmail.send_email")?.action, "Send Reply")
+        XCTAssertEqual(review("gmail.send_email")?.to, "alex@example.com")
+        XCTAssertEqual(review("gmail.send_email")?.body, "The plan is ready.")
+        authorization.draftOnly = MailSend.preventsSending("Please draft a reply to the email")
+        XCTAssertNil(review("gmail.send_email"))
+        XCTAssertNil(review("gmail.send_draft"))
+        XCTAssertEqual(review("gmail.create_draft")?.action, "Save Draft")
+        message["bcc"] = "other@example.com"
+        XCTAssertNil(review("gmail.create_draft"))
+        XCTAssertTrue(MailSend.preventsSending("Reply as a draft only"))
+        XCTAssertFalse(MailSend.preventsSending("Send the draft"))
+    }
+
+    func testExplicitGmailSendApprovesOnlyTheVerifiedDestination() throws {
+        let informal = "Send him a short email in Gmail about the plan"
+        XCTAssertTrue(MailSend.isRequested(informal))
+        XCTAssertTrue(MailSend.recipients(in: informal).isEmpty)
+        let recipients = MailSend.recipients(in: informal + "\n\nalex@example.com")
+        XCTAssertEqual(recipients, ["alex@example.com"])
+        XCTAssertTrue(MailSend.recipients(in: "Send an email to alex@example.com0").isEmpty)
+        var explicit = RelayMailWorker.Request(recipients: recipients, attachment: nil, reply: nil, followUp: nil)
+        let unverified = RelayMailWorker.Request(recipients: [], attachment: nil, reply: nil, followUp: nil)
+        var args: [String: Any] = [
+            "to": "alex@example.com", "subject": "Plan",
+            "payload": ["mime_type": "text/plain", "body": ["content": "The plan is ready."]]
+        ]
+        XCTAssertTrue(explicit.approvesSend(tool: "gmail.send_email", arguments: args, reply: nil))
+        XCTAssertFalse(unverified.approvesSend(tool: "gmail.send_email", arguments: args, reply: nil))
+        args["to"] = "someone-else@example.com"
+        XCTAssertFalse(explicit.approvesSend(tool: "gmail.send_email", arguments: args, reply: nil))
+
+        let selection = try XCTUnwrap(MailSend.reply(in: "Reply to alex@example.com in the Gmail thread “Plan”"))
+        let reply = try XCTUnwrap(MailSend.replyTarget(selection, inbound: ["emails": [[
+            "id": "original-123", "thread_id": "thread-1", "from_": "alex@example.com", "subject": "Re: Plan"
+        ]]], sent: nil))
+        args["to"] = "alex@example.com"
+        args["reply_message_id"] = "original-123"
+        XCTAssertTrue(unverified.approvesSend(tool: "gmail.send_email", arguments: args, reply: reply))
+        args["reply_message_id"] = "another-456"
+        XCTAssertFalse(unverified.approvesSend(tool: "gmail.send_email", arguments: args, reply: reply))
+        args.removeValue(forKey: "reply_message_id")
+        explicit.draftOnly = true
+        XCTAssertFalse(explicit.approvesSend(tool: "gmail.send_email", arguments: args, reply: nil))
+    }
+
     @MainActor
     func testWhatsAppReplyReusesOnlyItsOwnSavedCodexChat() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -184,6 +240,102 @@ final class RelayMonitoringTests: XCTestCase {
         XCTAssertNil(relay.error)
         XCTAssertEqual(relay.state.cursor, 1)
         XCTAssertTrue(relay.state.jobs.isEmpty)
+    }
+
+    @MainActor
+    func testQueueRecoversWhenTaskAndWorkerIgnoreTermination() async throws {
+        let files = FileManager.default
+        let root = URL(fileURLWithPath: "/tmp/relay-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: root) }
+        let database = root.appendingPathComponent("ChatStorage.sqlite")
+        let writer = try makeDatabase(at: database)
+        defer { sqlite3_close(writer) }
+
+        let launcher = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("CodexRelay")
+        let fakeCodex = root.appendingPathComponent("codex-fixture")
+        try """
+            #!/usr/bin/python3
+            import os, pathlib, signal, socket, sys, time
+
+            root = pathlib.Path(__file__).parent
+            if sys.argv[1] == "probe":
+                try:
+                    with socket.socket(socket.AF_UNIX) as probe:
+                        probe.bind(str(root / "probe.sock"))
+                except PermissionError:
+                    sys.exit(77)
+                sys.exit(0)
+            if sys.argv[1] == "sandbox":
+                sys.exit(0)
+            if sys.argv[1] == "app-server":
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                endpoint = pathlib.Path(os.environ["CODEX_HOME"]) / "app-server-control/app-server-control.sock"
+                endpoint.parent.mkdir(exist_ok=True)
+                endpoint.unlink(missing_ok=True)
+                with socket.socket(socket.AF_UNIX) as server:
+                    server.bind(str(endpoint))
+                    server.listen()
+                    server.settimeout(0.1)
+                    with (root / "server-starts").open("a") as log:
+                        log.write("started\\n")
+                    while root.exists():
+                        try:
+                            server.accept()[0].close()
+                        except socket.timeout:
+                            pass
+                sys.exit(0)
+            if "stall-in-fixture" in sys.stdin.read():
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                (root / "task-stalled").touch()
+                while root.exists():
+                    time.sleep(0.05)
+                sys.exit(1)
+            print('{"type":"turn.completed"}')
+            """.write(to: fakeCodex, atomically: true, encoding: .utf8)
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeCodex.path)
+        let probe = Process()
+        probe.executableURL = fakeCodex
+        probe.arguments = ["probe"]
+        try probe.run()
+        probe.waitUntilExit()
+        if probe.terminationStatus == 77 { throw XCTSkip("The test sandbox blocks Unix sockets.") }
+        XCTAssertEqual(probe.terminationStatus, 0)
+        do {
+            let store = try StateStore(root: root)
+            var state = RelayCore.State()
+            state.recover()
+            state.settings.liveExecution = true
+            state.settings.codexPath = fakeCodex.path
+            try store.save(state)
+        }
+        let relay = RelayModel(root: root, whatsAppURL: database, relayExecutableURL: launcher,
+                               taskLimit: .seconds(1), cancellationGrace: .milliseconds(200))
+        relay.start()
+        defer { relay.stop(); relay.stopWorker() }
+        XCTAssertEqual(relay.mode, .monitoring)
+
+        let now = Date().timeIntervalSinceReferenceDate
+        XCTAssertEqual(sqlite3_exec(writer, """
+            INSERT INTO ZWACHATSESSION VALUES(1,'fixture-chat','Test',0);
+            INSERT INTO ZWAMESSAGE VALUES
+              (2,1,'stall',1,\(now),'@codex stall-in-fixture',0),
+              (3,1,'next',1,\(now + 0.001),'@codex next-in-fixture',0);
+            """, nil, nil, nil), SQLITE_OK)
+        let deadline = ContinuousClock.now + .seconds(11)
+        while ContinuousClock.now < deadline, relay.state.jobs.first?.status != .succeeded {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let stalled = relay.state.jobs.first { $0.prompt == "stall-in-fixture" }
+        let next = relay.state.jobs.first { $0.prompt == "next-in-fixture" }
+        XCTAssertTrue(files.fileExists(atPath: root.appendingPathComponent("task-stalled").path))
+        XCTAssertEqual(stalled?.status, .failed)
+        XCTAssertEqual(next?.status, .succeeded)
+        XCTAssertFalse(relay.isBusy)
+        XCTAssertEqual(relay.mode, .monitoring)
+        let starts = try String(contentsOf: root.appendingPathComponent("server-starts"), encoding: .utf8)
+        XCTAssertEqual(starts.split(separator: "\n").count, 2)
     }
 
     @MainActor

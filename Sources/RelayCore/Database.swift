@@ -263,12 +263,13 @@ public final class WhatsAppDB {
         let attachment = isAttachment ? attachmentPreview(title: row.title, path: row.path) : nil
         let originalText = Self.previewText(row.text, limit: 12_000)
         let text = row.type == 0 ? originalText ?? snapshot : originalText
-        let matchesQuote = (parentID == 0 || parentID == row.id) && (stanza == nil || stanza == row.stanza)
+        let isOwnQuote = row.fromMe && (parentID == 0 || parentID == row.id) && (stanza == nil || stanza == row.stanza)
         let originalCommand: QuotePreview.OriginalCommand? =
-            matchesQuote && row.fromMe && Policy.command(row.text, settings: Settings()) != nil
+            isOwnQuote && Policy.command(row.text, settings: Settings()) != nil
             ? .init(date: Date(timeIntervalSinceReferenceDate: row.date), text: row.text) : nil
+        let outgoingAddress = isOwnQuote && row.type == 0 ? MailSend.standaloneAddress(row.text) : nil
         return QuotePreview(kind: "Quoted \(Self.messageKinds[row.type] ?? (isAttachment ? "attachment" : "message"))",
-                            text: text, attachment: attachment, originalCommand: originalCommand)
+                            text: text, attachment: attachment, originalCommand: originalCommand, outgoingAddress: outgoingAddress)
     }
 
     private static let messageKinds: [Int32: String] = [

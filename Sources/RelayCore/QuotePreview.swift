@@ -17,14 +17,16 @@ public struct QuotePreview: Codable, Equatable {
     public let attachment: Attachment?
     public let isDirectAttachment: Bool?
     public let originalCommand: OriginalCommand?
+    public let outgoingAddress: String?
 
     init(kind: String, text: String?, attachment: Attachment?, isDirectAttachment: Bool? = nil,
-         originalCommand: OriginalCommand? = nil) {
+         originalCommand: OriginalCommand? = nil, outgoingAddress: String? = nil) {
         self.kind = kind
         self.text = text
         self.attachment = attachment
         self.isDirectAttachment = isDirectAttachment
         self.originalCommand = originalCommand
+        self.outgoingAddress = outgoingAddress
     }
 
     static let unavailable = QuotePreview(kind: "Quoted message unavailable", text: nil, attachment: nil)

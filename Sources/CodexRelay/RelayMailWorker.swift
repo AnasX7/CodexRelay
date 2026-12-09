@@ -6,7 +6,7 @@ import RelayCore
 
 private let relayClientInfo = [
     "name": "codex_relay",
-    "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.1.0"
+    "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.1.4"
 ]
 
 final class RelaySocket {
@@ -184,17 +184,73 @@ enum RelayMailWorker {
         let reply: MailSend.Reply?
         let followUp: MailSend.FollowUp?
         var continuationThreadID: String? = nil
+        var draftOnly: Bool? = nil
+
+        func approvesSend(tool: String, arguments: [String: Any], reply: MailSend.ReplyTarget?) -> Bool {
+            guard tool == "gmail.send_email", draftOnly != true else { return false }
+            let authorizedRecipients = reply.map { Set([$0.recipient]) } ?? recipients
+            return MailSend.matches(arguments, recipients: authorizedRecipients, attachment: attachment, reply: reply)
+        }
+    }
+
+    struct Review: Codable {
+        static let filename = "gmail-review.json"
+        let action: String
+        let to: String
+        let subject: String
+        let body: String
+        let attachment: String?
+        let expires: Date
+
+        init?(tool: String, arguments: [String: Any], authorization: Request, reply: MailSend.ReplyTarget?) {
+            let draft = tool == "gmail.create_draft"
+            guard draft || (tool == "gmail.send_email" && authorization.draftOnly != true) else { return nil }
+            let to = arguments["to"] as? String ?? ""
+            var checked = arguments
+            if draft && to.isEmpty { checked["to"] = "me" }
+            guard let normalized = checked["to"] as? String, let recipients = MailSend.reviewRecipients(normalized),
+                  MailSend.matches(checked, recipients: authorization.recipients.isEmpty ? recipients : authorization.recipients,
+                                   attachment: authorization.attachment, reply: reply,
+                                   reviewReply: authorization.recipients.isEmpty),
+                  let subject = arguments["subject"] as? String, subject.count <= 998,
+                  let payload = arguments["payload"] as? [String: Any], let content = payload["body"] as? [String: Any],
+                  let body = content["content"] as? String, body.utf8.count <= 40_000 else { return nil }
+            self.to = to
+            self.subject = subject
+            self.body = body
+            self.attachment = (arguments["attachment_files"] as? [String])?.first.map {
+                URL(fileURLWithPath: $0).lastPathComponent
+            }
+            action = draft ? "Save Draft" : (arguments["reply_message_id"] as? String ?? "").isEmpty ? "Send Email" : "Send Reply"
+            expires = Date().addingTimeInterval(120)
+        }
+
+        func waitForDecision(in directory: URL) throws -> Bool {
+            let path = directory.appendingPathComponent(Self.filename)
+            try JSONEncoder().encode(self).write(to: path, options: .atomic)
+            defer { try? FileManager.default.removeItem(at: path) }
+            var stdin = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+            let deadline = ContinuousClock.now + .seconds(120)
+            while ContinuousClock.now < deadline {
+                let result = Darwin.poll(&stdin, 1, 250)
+                if result > 0 {
+                    var byte: UInt8 = 0
+                    return Darwin.read(STDIN_FILENO, &byte, 1) == 1 && byte == 1 && Date() < expires
+                }
+                if result < 0 && errno != EINTR { return false }
+            }
+            return false
+        }
     }
 
     static func run(socketPath: String, directory: URL) throws {
+        signal(SIGINT, SIG_IGN)
+        var interrupt: DispatchSourceSignal?
+        defer { interrupt?.cancel() }
         let authorization = try JSONDecoder().decode(Request.self,
             from: Data(contentsOf: directory.appendingPathComponent("mail-authorization.json")))
         let input = directory.appendingPathComponent("prompt.txt")
         let output = directory.appendingPathComponent("result.txt")
-        var recipients = authorization.recipients
-        guard !recipients.isEmpty || authorization.reply != nil || authorization.followUp != nil else {
-            throw RelayError("Supply a recipient email address to send from WhatsApp.")
-        }
         let socket = try RelaySocket(path: socketPath)
         try socket.upgrade()
         func log(_ event: [String: Any]) throws {
@@ -245,7 +301,6 @@ enum RelayMailWorker {
                 throw RelayError(message)
             }
             replyTarget = target
-            recipients = [target.recipient]
             request += "\n\nRelay verified this Gmail reply target. If it matches my request, use Send Email once with to \(target.recipient), subject Re: \(target.subject), and reply_message_id \(target.messageID). Send plain text. If my request names a different person or conversation, ask me to clarify."
         }
         let threadID: String
@@ -262,13 +317,14 @@ enum RelayMailWorker {
         } else {
             threadID = try startThread(ephemeral: false, callID: 6)
         }
-        try socket.send(["method": "turn/start", "id": 3, "params": ["threadId": threadID, "input": [
-            ["type": "text", "text": request, "text_elements": [] as [String]],
-            ["type": "mention", "name": "Gmail", "path": "app://\(MailSend.gmail)"]
-        ]]])
+        var items: [[String: Any]] = [["type": "text", "text": request, "text_elements": [] as [String]]]
+        if !authorization.recipients.isEmpty || replyTarget != nil {
+            items.append(["type": "mention", "name": "Gmail", "path": "app://\(MailSend.gmail)"])
+        }
+        try socket.send(["method": "turn/start", "id": 3, "params": ["threadId": threadID, "input": items]])
         var turnID: String?
-        var accepted = false
-        var sent = false
+        var reviewOffered = false
+        var sendAuthorized = false
         var answer = ""
         while true {
             let event = try socket.receive()
@@ -278,6 +334,12 @@ enum RelayMailWorker {
                     throw RelayError("The App Server rejected the Gmail chat request.")
                 }
                 turnID = id
+                let source = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global(qos: .utility))
+                source.setEventHandler {
+                    try? interruptTurn(socketPath: socketPath, threadID: threadID, turnID: id)
+                }
+                source.resume()
+                interrupt = source
                 try log(["type": "thread.started", "thread_id": threadID])
                 continue
             }
@@ -288,32 +350,43 @@ enum RelayMailWorker {
                     let meta = (params["_meta"] ?? params["meta"]) as? [String: Any]
                     let requestedTurn = params["turnId"] as? String
                     let mode = params["mode"] as? String
-                    let matchesTurn = requestedTurn == turnID || (requestedTurn == nil && authorization.continuationThreadID == nil)
-                    let valid = !accepted && turnID != nil && matchesTurn
+                    let tool = meta?["tool_name"] as? String ?? ""
+                    let gmail = meta?["connector_id"] as? String == MailSend.gmail
+                    let valid = !reviewOffered && turnID != nil && (requestedTurn == nil || requestedTurn == turnID)
                         && params["serverName"] as? String == "codex_apps"
                         && (mode == "form" || mode == "openai/form")
                         && meta?["codex_approval_kind"] as? String == "mcp_tool_call"
                         && meta?["source"] as? String == "connector"
-                        && meta?["connector_id"] as? String == MailSend.gmail
-                        && meta?["tool_name"] as? String == "gmail.send_email"
-                        && MailSend.matches(meta?["tool_params"] as? [String: Any] ?? [:],
-                                            recipients: recipients, attachment: authorization.attachment, reply: replyTarget)
-                    if valid {
-                        accepted = true
-                        try log(["type": "mail.send_authorized", "thread_id": threadID])
-                    } else if meta?["connector_id"] as? String == MailSend.gmail,
-                              meta?["tool_name"] as? String == "gmail.send_email", !accepted {
+                        && gmail
+                    var approved = false
+                    let arguments = meta?["tool_params"] as? [String: Any] ?? [:]
+                    if valid, let review = Review(tool: tool, arguments: arguments,
+                                                  authorization: authorization, reply: replyTarget) {
+                        reviewOffered = true
+                        let verifiedTurn = requestedTurn == turnID || authorization.continuationThreadID == nil
+                        if verifiedTurn && authorization.approvesSend(tool: tool, arguments: arguments, reply: replyTarget) {
+                            approved = true
+                        } else {
+                            approved = try review.waitForDecision(in: directory)
+                        }
+                        if approved && tool == "gmail.send_email" {
+                            sendAuthorized = true
+                            try log(["type": "mail.send_authorized", "thread_id": threadID])
+                        } else if !approved {
+                            try log(["type": "mail.review_declined"])
+                        }
+                    } else if gmail && !reviewOffered {
                         try log(["type": "mail.needs_approval"])
                     }
-                    let content: Any = valid ? [:] as [String: Any] : NSNull()
-                    try socket.send(["id": id, "result": ["action": valid ? "accept" : "decline",
+                    let content: Any = approved ? [:] as [String: Any] : NSNull()
+                    try socket.send(["id": id, "result": ["action": approved ? "accept" : "decline",
                                                           "content": content]])
                 } else {
                     try socket.send(["id": id, "error": ["code": -32000, "message": "Relay cannot approve this request."]])
                 }
                 continue
             }
-            if authorization.continuationThreadID != nil {
+            if method == "item/completed" || method == "turn/completed" {
                 let eventTurn = params["turnId"] as? String ?? (params["turn"] as? [String: Any])?["id"] as? String
                 guard let turnID, eventTurn == turnID else { continue }
             }
@@ -321,29 +394,35 @@ enum RelayMailWorker {
                 if item["type"] as? String == "agentMessage", let text = item["text"] as? String {
                     answer = text
                 }
-                if accepted, item["type"] as? String == "mcpToolCall",
-                   item["server"] as? String == "codex_apps", item["tool"] as? String == "gmail.send_email",
-                   item["status"] as? String == "completed",
-                   (item["result"] as? [String: Any])?["isError"] as? Bool != true {
-                    sent = true
-                    try log(["type": "mail.sent", "thread_id": threadID])
-                }
-                if !accepted, item["tool"] as? String == "gmail.send_email",
-                   let message = (item["error"] as? [String: Any])?["message"] as? String,
-                   message.range(of: #"(?i)\b(?:approval|elicitation)\b"#, options: .regularExpression) != nil {
-                    try log(["type": "mail.needs_approval"])
+                if item["type"] as? String == "mcpToolCall" {
+                    var normalized = item
+                    normalized["type"] = "mcp_tool_call"
+                    let outcomeEvent: [String: Any] = ["type": "item.completed", "item": normalized]
+                    if let outcome = ConnectorOutcome(event: outcomeEvent) {
+                        if sendAuthorized && outcome.tool == "gmail.send_email" && outcome.status == .succeeded {
+                            try log(["type": "mail.sent", "thread_id": threadID])
+                        }
+                        try log(outcomeEvent)
+                    }
                 }
             }
             if method == "turn/completed" {
-                if !sent {
-                    answer = accepted ? "Gmail send was not confirmed. Check Sent Mail before retrying.\n\n" + answer
-                        : "No email was sent.\n\n" + answer
-                }
+                try log(["type": "turn.completed"])
                 try answer.write(to: output, atomically: true, encoding: .utf8)
-                guard sent else { throw RelayError("Relay could not confirm a Gmail send.") }
+                guard (params["turn"] as? [String: Any])?["status"] as? String == "completed" else {
+                    throw RelayError("The Codex turn did not complete.")
+                }
                 return
             }
         }
+    }
+
+    private static func interruptTurn(socketPath: String, threadID: String, turnID: String) throws {
+        let socket = try RelaySocket(path: socketPath)
+        try socket.upgrade(timeout: 3)
+        _ = try socket.result("initialize", id: 1, params: ["clientInfo": relayClientInfo])
+        try socket.send(["method": "initialized"])
+        _ = try socket.result("turn/interrupt", id: 2, params: ["threadId": threadID, "turnId": turnID])
     }
 }
 #endif
