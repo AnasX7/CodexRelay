@@ -73,6 +73,7 @@ final class RelayModel: ObservableObject {
             self.store = store
             var initial = try store.load()
             initial.recover()
+            initial.settings.followStandaloneUpdates()
             let shouldResume = initial.resumeMonitoringAfterLogin == true && initial.monitoringMode == .monitoring
                 && loginSession != nil && initial.monitoringLoginSession != nil
                 && initial.monitoringLoginSession != loginSession
@@ -142,6 +143,8 @@ final class RelayModel: ObservableObject {
     }
     func save(_ settings: RelayCore.Settings) -> Bool {
         guard canEdit else { return false }
+        var settings = settings
+        settings.followStandaloneUpdates()
         do {
             let db = try openDatabase()
             whatsAppConnected = true

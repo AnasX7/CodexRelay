@@ -19,16 +19,16 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundleIconName</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>24</string>
-<key>CFBundleShortVersionString</key><string>1.1.4</string>
+<key>CFBundleVersion</key><string>25</string>
+<key>CFBundleShortVersionString</key><string>1.1.5</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
 /usr/bin/plutil -lint "$APP/Contents/Info.plist"
-/usr/bin/plutil -replace CFBundleVersion -string "${RELAY_BUILD_NUMBER:-24}" "$APP/Contents/Info.plist"
-/usr/bin/plutil -replace CFBundleShortVersionString -string "${RELAY_VERSION:-1.1.4}" "$APP/Contents/Info.plist"
+/usr/bin/plutil -replace CFBundleVersion -string "${RELAY_BUILD_NUMBER:-25}" "$APP/Contents/Info.plist"
+/usr/bin/plutil -replace CFBundleShortVersionString -string "${RELAY_VERSION:-1.1.5}" "$APP/Contents/Info.plist"
 /usr/bin/codesign --force --sign "${RELAY_SIGNING_IDENTITY:--}" "$APP"
 /usr/bin/codesign --verify --strict "$APP"
 printf '\nBuilt: %s\n' "$APP"

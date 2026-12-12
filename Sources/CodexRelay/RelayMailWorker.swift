@@ -6,7 +6,7 @@ import RelayCore
 
 private let relayClientInfo = [
     "name": "codex_relay",
-    "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.1.4"
+    "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.1.5"
 ]
 
 final class RelaySocket {

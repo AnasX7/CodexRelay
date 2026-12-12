@@ -15,6 +15,19 @@ public struct Settings: Codable, Equatable {
     public var disabledApps: [String: String]?
     public func permitsApp(_ id: String) -> Bool { connectedTools == true && disabledApps?[id] == nil }
     public init() {}
+
+    public mutating func followStandaloneUpdates(home: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        let root = home.appendingPathComponent(".codex/packages/standalone")
+        let releases = root.appendingPathComponent("releases").path + "/"
+        guard codexPath.hasPrefix(releases),
+              codexPath.dropFirst(releases.count).range(
+                of: #"\A[0-9]+\.[0-9]+\.[0-9]+-(?:aarch64|x86_64)-apple-darwin/bin/codex\z"#,
+                options: .regularExpression) != nil else { return }
+        let current = root.appendingPathComponent("current/bin/codex").path
+        if FileManager.default.isExecutableFile(atPath: current) {
+            codexPath = current
+        }
+    }
 }
 public struct Command: Equatable {
     public let prompt: String

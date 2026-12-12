@@ -4,6 +4,27 @@ import CSQLite
 @testable import RelayCore
 
 final class RelayCoreTests: XCTestCase {
+    func testStandaloneCodexFollowsUpdatesAfterOldReleaseDisappears() throws {
+        let files = FileManager.default
+        let home = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: home) }
+        let root = home.appendingPathComponent(".codex/packages/standalone")
+        let old = root.appendingPathComponent("releases/0.174.0-aarch64-apple-darwin/bin/codex").path
+        var settings = Settings()
+        settings.codexPath = old
+        settings.followStandaloneUpdates(home: home)
+        XCTAssertEqual(settings.codexPath, old)
+
+        let current = root.appendingPathComponent("current/bin/codex")
+        try files.createDirectory(at: current.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try files.createSymbolicLink(atPath: current.path, withDestinationPath: "/usr/bin/true")
+        settings.followStandaloneUpdates(home: home)
+        XCTAssertEqual(settings.codexPath, current.path)
+        settings.codexPath = "/opt/custom/bin/codex"
+        settings.followStandaloneUpdates(home: home)
+        XCTAssertEqual(settings.codexPath, "/opt/custom/bin/codex")
+    }
+
     func testWhatsAppPermissionErrorIsSpecificToDeniedAccess() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }

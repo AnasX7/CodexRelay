@@ -63,6 +63,8 @@ To see Relay chats in Codex Desktop, run the connection installer for your insta
 
 Use `/Applications/Codex Relay.app` in that command if you used the one-step installer.
 
+**Upgrading to 1.1.5** — Open the updated Relay first. It moves version-specific standalone Codex paths to `current/bin/codex` when available. If you set up the Desktop connection with a version-specific path, run the connection installer above once more to update the SSH service.
+
 In Relay’s Advanced settings, choose **Open Codex Desktop Connection…** and enable **codex-relay** in Desktop. You can also opt in to **Resume monitoring after login** in Relay’s WhatsApp settings.
 
 ## Contributing
